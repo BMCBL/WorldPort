@@ -203,7 +203,14 @@ impl State {
         self.legacy_paths_cleanup_attempted = true;
         for key in [LEGACY_STORAGE_SOURCE, LEGACY_STORAGE_TARGET] {
             if let Err(error) = storage_delete(key) {
-                log_warn(format!("Unable to remove obsolete WorldPort storage key {key}: {}", error.code));
+                emit_host_log(
+                    LogLevel::Warn,
+                    "lifecycle",
+                    &format!(
+                        "Unable to remove obsolete WorldPort storage key {key}: {}",
+                        error.code
+                    ),
+                );
             }
         }
     }
@@ -217,9 +224,14 @@ impl State {
         if self.log.len() >= LOG_LINES {
             self.log.pop_front();
         }
-        #[cfg(target_arch = "wasm32")]
-        bmcbl_plugin_api::log_info(&message);
         self.log.push_back(message);
+    }
+
+    /// Records a user-facing note and mirrors it into the host log namespace.
+    fn announce(&mut self, level: LogLevel, module: &str, message: impl Into<String>) {
+        let message = message.into();
+        emit_host_log(level, module, &message);
+        self.note(message);
     }
 
     /// Loads the native module when an instance is not available yet.
@@ -248,14 +260,14 @@ impl State {
             self.install_required = true;
             return Ok(());
         };
-        self.note("正在加载原生转换组件");
+        self.announce(LogLevel::Info, "native", "正在加载原生转换组件");
         self.native = Native::Loading(native::load(&digest)?);
         Ok(())
     }
 
     fn fetch_component(&mut self) -> PluginResult<()> {
         self.install_required = true;
-        self.note("正在查找当前平台的原生转换组件");
+        self.announce(LogLevel::Info, "native", "正在查找当前平台的原生转换组件");
         self.native = Native::FetchingRegistry(updates::fetch_registry()?);
         Ok(())
     }
@@ -275,13 +287,22 @@ impl State {
                 "原生组件缺少可校验的下载信息。",
             ));
         };
-        self.note(format!("正在下载原生组件 {}（{} 个候选来源）", component.version, request.urls.len()));
+        self.announce(
+            LogLevel::Info,
+            "updates",
+            format!(
+                "正在下载原生组件 {}（{} 个候选来源）",
+                component.version,
+                request.urls.len()
+            ),
+        );
         let job = download_verified(request)?;
         self.native = Native::Downloading { component, job };
         Ok(())
     }
 
     fn native_error(&mut self, message: String) {
+        emit_host_log(LogLevel::Warn, "native", &message);
         self.running = false;
         self.detecting = false;
         self.stage.clear();
@@ -399,6 +420,14 @@ impl State {
         self.unmapped_total = 0;
         self.report = None;
         self.persist_preferences();
+        emit_host_log(
+            LogLevel::Info,
+            "convert",
+            &format!(
+                "开始转换世界：{} -> {}（{} 个任务，压缩级别 {}）",
+                self.source, self.target, self.jobs, self.compression
+            ),
+        );
         self.dispatch(Command::Start { request })?;
         self.request = None;
         self.running = true;
@@ -409,6 +438,7 @@ impl State {
     }
 
     fn cancel(&mut self) -> PluginResult<()> {
+        emit_host_log(LogLevel::Info, "convert", "请求取消转换");
         if matches!(self.pending, Some(Command::Start { .. })) {
             self.pending = None;
             self.apply_event(Event::Cancelled);
@@ -432,7 +462,11 @@ impl State {
             self.apply_event(item.event);
         }
         if gap {
-            self.note("事件有丢失，已请求一次完整状态");
+            self.announce(
+                LogLevel::Warn,
+                "native",
+                "原生事件存在缺口，正在请求完整状态",
+            );
             self.pending = Some(Command::Snapshot);
         }
         Ok(())
@@ -459,17 +493,19 @@ impl State {
                 if self.target.trim().is_empty() {
                     self.target = suggest_target(&path, &info);
                 }
-                self.note(format!(
+                let message = format!(
                     "已识别 {} 世界「{}」（{}）",
                     if info.edition == "java" { "Java" } else { "基岩" },
                     info.level_name,
                     info.version
-                ));
+                );
+                self.announce(LogLevel::Info, "world", message);
                 self.info = Some(info);
             }
             Event::DetectFailed { path, message } => {
                 self.detecting = false;
                 if path == source_directory(&self.source) {
+                    emit_host_log(LogLevel::Warn, "world", &format!("世界检测失败：{message}"));
                     self.info = None;
                     self.detect_error = Some(message);
                 }
@@ -502,6 +538,7 @@ impl State {
                     if !self.stage.is_empty() && !self.finished_stages.contains(&self.stage) {
                         self.finished_stages.push(self.stage.clone());
                     }
+                    emit_host_log(LogLevel::Info, "convert", &format!("转换阶段：{stage}"));
                     self.stage = stage;
                 }
                 self.done = done;
@@ -509,7 +546,7 @@ impl State {
                 self.elapsed_ms = elapsed_ms;
                 self.eta_ms = eta_ms;
                 if !message.is_empty() {
-                    self.note(message);
+                    self.announce(LogLevel::Info, "convert", message);
                 }
             }
             Event::Warnings { rows, unmapped_total } => {
@@ -521,28 +558,33 @@ impl State {
                 self.stage.clear();
                 self.unmapped_total = report.unmapped_total;
                 self.warnings = report.warnings.clone();
-                self.message = Some(format!(
+                let message = format!(
                     "转换完成：{} 个区块 / {} 个方块，用时 {:.1} 秒",
                     report.chunks,
                     report.blocks,
                     report.elapsed_ms as f64 / 1000.0
-                ));
-                self.note(self.message.clone().unwrap_or_default());
+                );
+                self.announce(LogLevel::Info, "convert", message.clone());
+                self.message = Some(message);
                 let _ = show_toast(ToastKind::Success, "世界转换完成");
                 self.report = Some(report);
             }
             Event::Failed { message } => {
+                emit_host_log(LogLevel::Warn, "convert", &format!("转换失败：{message}"));
                 self.running = false;
                 self.stage.clear();
                 self.message = None;
                 self.problem = Some(message);
             }
             Event::Cancelled => {
+                emit_host_log(LogLevel::Info, "convert", "转换已取消");
                 self.running = false;
                 self.stage.clear();
                 self.message = Some("转换已取消".to_string());
             }
-            Event::Log { message, .. } => self.note(message),
+            Event::Log { level, message } => {
+                self.announce(protocol_log_level(&level), "native", message);
+            }
             Event::State {
                 running,
                 stage,
@@ -880,6 +922,11 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
                 }
                 state.detecting = false;
                 state.browse = None;
+                emit_host_log(
+                    LogLevel::Warn,
+                    "native",
+                    &format!("提交原生命令失败：{}", error.message),
+                );
                 state.problem = Some(format!("提交原生命令失败：{}", error.message));
             }
         }
@@ -892,6 +939,7 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
     {
         let job = state.cancel_job.take().expect("matched cancel job");
         if let Err(error) = job.try_take() {
+            emit_host_log(LogLevel::Warn, "convert", &format!("取消失败：{}", error.message));
             state.problem = Some(format!("取消失败：{}", error.message));
         }
         changed = true;
@@ -904,7 +952,14 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
                 changed = true;
             }
             Ok(_) => {}
-            Err(error) => state.problem = Some(format!("读取原生事件失败：{}", error.message)),
+            Err(error) => {
+                emit_host_log(
+                    LogLevel::Warn,
+                    "native",
+                    &format!("读取原生事件失败：{}", error.message),
+                );
+                state.problem = Some(format!("读取原生事件失败：{}", error.message));
+            }
         }
     }
     if state.submit.is_none() && let Some(command) = state.pending.take() {
@@ -912,6 +967,24 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
         changed = true;
     }
     Ok(changed)
+}
+
+fn protocol_log_level(level: &str) -> LogLevel {
+    match level {
+        "debug" => LogLevel::Debug,
+        "warn" => LogLevel::Warn,
+        "error" => LogLevel::Error,
+        _ => LogLevel::Info,
+    }
+}
+
+/// Sends a line to the host log namespace; native builds (tests) skip the
+/// component import so the crate still links outside wasm.
+fn emit_host_log(level: LogLevel, module: &str, message: &str) {
+    #[cfg(target_arch = "wasm32")]
+    bmcbl_plugin_api::log_with_module(level, module, message);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (level, module, message);
 }
 
 fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
@@ -941,14 +1014,18 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
                     match updates::registry_component(&text, &platform) {
                         Ok(component) => {
                             if let Err(error) = state.begin_component_download(component) {
-                                state.note(error.message);
+                                state.announce(LogLevel::Warn, "updates", error.message);
                                 state.native = Native::FetchingRelease(updates::fetch_release_index()?);
                             }
                         }
                         Err(error) => {
                             // The registry is a preferred mirror, not a
                             // requirement; a GitHub release works too.
-                            state.note(format!("插件目录不可用：{}", error.message));
+                            state.announce(
+                                LogLevel::Warn,
+                                "updates",
+                                format!("插件目录不可用：{}", error.message),
+                            );
                             state.native =
                                 Native::FetchingRelease(updates::fetch_release_index()?);
                         }
@@ -956,7 +1033,11 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
                 }
                 Ok(None) => state.native = Native::FetchingRegistry(job),
                 Err(error) => {
-                    state.note(format!("读取插件目录失败：{}", error.message));
+                    state.announce(
+                        LogLevel::Warn,
+                        "updates",
+                        format!("读取插件目录失败：{}", error.message),
+                    );
                     state.native = Native::FetchingRelease(updates::fetch_release_index()?);
                 }
             }
@@ -995,10 +1076,14 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
         Native::Downloading { component, job } if job.is_ready(event) => {
             match job.try_take() {
                 Ok(Some(task)) => {
-                    state.note(format!(
-                        "正在校验原生组件 {}，请在 BMCBL 授权窗口确认安装",
-                        component.version
-                    ));
+                    state.announce(
+                        LogLevel::Info,
+                        "updates",
+                        format!(
+                            "正在校验原生组件 {}，请在 BMCBL 授权窗口确认安装",
+                            component.version
+                        ),
+                    );
                     let job = native::download(&task, component.sha256())?;
                     state.native = Native::Installing { component, job };
                 }
@@ -1016,7 +1101,11 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
                     state.digest = Some(digest.clone());
                     state.digest_input = digest.clone();
                     let _ = storage_set(STORAGE_DIGEST, &digest);
-                    state.note(format!("原生组件 {} 已安装", component.version));
+                    state.announce(
+                        LogLevel::Info,
+                        "updates",
+                        format!("原生组件 {} 已安装", component.version),
+                    );
                     // install-download has already requested explicit host approval.
                     // Do not retry installation automatically if this load fails.
                     state.native = Native::Loading(native::load(&digest)?);
@@ -1040,7 +1129,7 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
                     // At startup a missing approval is a normal first-install
                     // state. Never start a download or prompt without a click.
                     if !state.install_required && needs_approval && state.install_requested {
-                        state.note("原生组件尚未授权，开始校验安装");
+                        state.announce(LogLevel::Info, "native", "原生组件尚未授权，开始校验安装");
                         if let Err(error) = state.fetch_component() {
                             state.native_error(error.message);
                         }
@@ -1048,7 +1137,7 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
                         state.install_required = true;
                         state.install_requested = false;
                         if needs_approval {
-                            state.note("当前组件尚未获得授权");
+                            state.announce(LogLevel::Info, "native", "当前组件尚未获得授权");
                             state.problem = None;
                         } else {
                             state.native_error(format!("加载原生组件失败：{}。请重试校验安装。", error.message));
@@ -1061,7 +1150,7 @@ fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<boo
         Native::Creating(module, job) if job.is_ready(event) => {
             match job.try_take() {
                 Ok(Some(instance)) => {
-                    state.note("原生转换组件已就绪");
+                    state.announce(LogLevel::Info, "native", "原生转换组件已就绪");
                     state.install_required = false;
                     state.install_requested = false;
                     if let Some(digest) = &state.digest {
