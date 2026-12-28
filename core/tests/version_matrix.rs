@@ -123,7 +123,7 @@ fn palette_chunk(data_version: i32) -> NbtTag {
         ("xPos", NbtTag::Int(CHUNK_X)),
         ("zPos", NbtTag::Int(CHUNK_Z)),
         ("yPos", NbtTag::Int(-4)),
-        ("Status", tag_string(if data_version >= 3578 { "minecraft:full" } else { "full" })),
+        (if data_version >= 5136 { "status" } else { "Status" }, tag_string(if data_version >= 3578 { "minecraft:full" } else { "full" })),
         ("sections", tag_list(vec![section])),
         ("Heightmaps", compound([
             ("WORLD_SURFACE", NbtTag::LongArray(vec![0; 37])),
@@ -261,6 +261,8 @@ fn every_version_converts_java_to_bedrock_and_back_without_palette_differences()
         let chunk = b.read_chunk(JeDimension::Overworld, JeChunkPos::new(CHUNK_X, CHUNK_Z))
             .unwrap().expect("reconstructed chunk");
         assert_eq!(chunk.get("DataVersion"), Some(&NbtTag::Int(data_version)), "{version}");
+        let key = if data_version >= 5136 { "status" } else { "Status" };
+        assert_eq!(chunk.get_str(key), Some(if data_version >= 3578 { "minecraft:full" } else { "full" }));
         assert_eq!(chunk.get("xPos"), Some(&NbtTag::Int(CHUNK_X)), "{version}");
         assert_eq!(chunk.get("zPos"), Some(&NbtTag::Int(CHUNK_Z)), "{version}");
         assert_eq!(chunk.get("yPos"), Some(&NbtTag::Int(-4)), "{version}");
@@ -288,10 +290,37 @@ fn every_version_converts_java_to_bedrock_and_back_without_palette_differences()
 
 
 #[test]
+fn upgrading_and_downgrading_across_schema_boundaries_keeps_shared_terrain() {
+    // Include both directions across player-spawn, block-state and chunk-status changes.
+    for (source_version, target_version) in [("1.21.8","26.4"),("26.4","1.21.8"),
+        ("1.21.8","1.21.9"),("1.21.9","1.21.8"),("26.3","26.4"),("26.4","26.3")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let bedrock = dir.path().join("bedrock");
+        let dest = dir.path().join("dest");
+        let data = JavaCatalog::bundled(source_version).unwrap().data_version();
+        make_world(&src,data);
+        let mut forward = ConversionPlan::new(&src,&bedrock);
+        forward.jobs = 2;
+        convert::run(&forward, &ConversionOptions::default()).unwrap();
+        let mut reverse = ConversionPlan::new(&bedrock,&dest);
+        reverse.jobs = 2;
+        reverse.target_version = Some(target_version.into());
+        convert::run(&reverse, &ConversionOptions::default()).unwrap();
+        let java_source = JavaWorld::open(&src).unwrap();
+        let java_target = JavaWorld::open(&dest).unwrap();
+        let compared = compare_java(&java_source,&java_target,JeDimension::Overworld).unwrap();
+        assert_eq!(compared.compared_chunks,1,"{source_version} → {target_version}");
+        assert!(compared.compared_non_air_positions > 0);
+        assert_eq!((compared.block_mismatches,compared.biome_mismatches),(0,0),"{source_version} → {target_version}");
+    }
+}
+
+#[test]
 fn local_player_coordinates_and_storage_follow_target_edition() {
     const UUID: [i32; 4] = [1, 2, 3, 4];
     const FILE: &str = "00000001-0000-0002-0000-000300000004.dat";
-    for (version, data_version) in [("1.20.6", 3839), ("1.21.8", 4440), ("26.4", 5128)] {
+    for (version, data_version) in [("1.20.6", 3839), ("1.21.8", 4440), ("26.4", 5136)] {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let bedrock = dir.path().join("bedrock");

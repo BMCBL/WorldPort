@@ -541,7 +541,7 @@ mod tests {
             ("SpawnZ", NbtTag::Int(31)), ("SpawnDimension", NbtTag::Int(1)),
             ("SpawnAngle", NbtTag::Float(90.0)), ("SpawnForced", NbtTag::Byte(1)),
         ]);
-        for version in [3839, 4189, 4440, 4554, 4786, 4903, 5128] {
+        for version in [3839, 4189, 4440, 4554, 4786, 4903, 5136] {
             let java = bedrock_to_java(&bedrock, [1, 2, 3, 4], version);
             if version < 4315 {
                 assert_eq!(java.get_int("SpawnX"), Some(-513));

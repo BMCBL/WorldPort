@@ -598,7 +598,7 @@ fn convert_position(
     // Only generation status is needed; don't walk every section to summarize it.
     profiler.start();
     let data = chunk.get("Level").unwrap_or(&chunk);
-    let status = data.get_str("Status").unwrap_or_else(|| {
+    let status = crate::je::chunk::generation_status(data).unwrap_or_else(|| {
         if data.get_bool("TerrainPopulated") == Some(true) { "full" } else { "" }
     });
     if !status.ends_with("full") {

@@ -85,3 +85,25 @@ Pass `--bedrock-fixture <bedrock_spawn integration-test executable>` to start
 with an independent raw Bedrock v9 LevelDB instead of a Java-generated world.
 The vanilla server verifies the spawn-relative block and five absolute block
 probes (including a negative vertical section and a region boundary).
+
+### Release boundaries verified in vanilla
+
+Java 1.21.9 switched to a compound world spawn, 26.3 switched block palette
+entries to lowercase keys, and 26.4 requires lowercase chunk `status`. The 26.4
+catalog was checked against the official release JAR (DataVersion **5136**,
+1,311 block IDs); the Chunker directory bearing that name still identified
+Snapshot 8 (5128). A stale registry must not downgrade a verified release.
+
+Use `--bedrock-subchunk 8` or `9` with `--bedrock-fixture` to generate
+independent fixtures (v8 stores height in the key; v9 also embeds a signed Y).
+Use `--source-jar` with a different target `--jar` for cross-release tests;
+`--copper-bars preserved|absent` checks a post-1.21.8 block on upgrade/downgrade.
+
+Release 0.0.16 was verified with actual vanilla 1.21.8, 1.21.9, 26.3 and
+26.4 dedicated servers. The Bedrock-first cases exercised v8 and v9 LevelDB
+terrain, world spawn, region/chunk boundaries and two vertical sections.
+1.21.8 → Bedrock → 26.4 retained all four control blocks; 26.4 → Bedrock →
+1.21.8 retained the common controls and correctly dropped unsupported copper
+bars. Synthetic CI checks additionally cover the six upgrade/downgrade
+directions in `version_matrix.rs`. These fixtures do not certify every block,
+player, entity, modded world or corruption case.

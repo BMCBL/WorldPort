@@ -718,7 +718,7 @@ fn read_chunk(
     // overworld starts at -64 (section -4), the nether and end at 0.
     root.insert("yPos".to_string(), NbtTag::Int(min_y.div_euclid(16)));
     root.insert(
-        "Status".to_string(),
+        crate::je::chunk::status_key_for_target(target.data_version).to_string(),
         NbtTag::String(target.status().to_string()),
     );
     root.insert("sections".to_string(), tag_list(sections));

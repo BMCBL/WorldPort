@@ -1,7 +1,7 @@
 {
   "id": "26.4",
-  "name": "26.4 Snapshot 8",
+  "name": "26.4",
   "type": "release",
-  "data_version": 5128,
-  "source": "Chunker cli/data/java (extracted from the vanilla server)"
+  "data_version": 5136,
+  "source": "Mojang vanilla release 26.4; bundled version.json and official server --reports blocks.json"
 }

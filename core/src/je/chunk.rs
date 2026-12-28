@@ -4,6 +4,17 @@ use bedrock_nbt::NbtTag;
 
 use crate::nbt::NbtExt;
 
+/// From the 26.4 release, vanilla rejects a chunk without lowercase status.
+/// The file version and field spelling must agree, not just the palette.
+pub const fn status_key_for_target(data_version: i32) -> &'static str {
+    if data_version >= 5136 { "status" } else { "Status" }
+}
+
+/// Old worlds and worlds between upgrades can contain either spelling.
+pub fn generation_status(data: &NbtTag) -> Option<&str> {
+    data.get_str("status").or_else(|| data.get_str("Status"))
+}
+
 /// Vanilla 26.3 accepts a bare ID (wrapped under the empty key in a mixed
 /// NBT list) or a compound with lowercase keys. Older worlds use Name.
 pub fn palette_id(entry: &NbtTag) -> Option<&str> {
@@ -54,8 +65,7 @@ pub fn summarize(chunk: &NbtTag) -> ChunkSummary {
             .get_int("DataVersion")
             .and_then(|value| i32::try_from(value).ok())
             .unwrap_or(0),
-        status: data
-            .get_str("Status")
+        status: generation_status(data)
             .unwrap_or_else(|| {
                 if data.get_bool("TerrainPopulated") == Some(true) {
                     "full"

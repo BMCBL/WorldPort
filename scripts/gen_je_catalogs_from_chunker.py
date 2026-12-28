@@ -59,7 +59,21 @@ def main(versions: list[str]) -> int:
             print(f"skip {version}: no world_version", file=sys.stderr)
             continue
 
+        source_name = metadata.get("name", version)
+        if any(word in source_name.lower() for word in ("snapshot", "pre-release", "release candidate")) and source_name != version:
+            print(f"skip {version}: upstream contains {source_name}, not the requested release")
+            continue
         target = DATA / version
+        # A release-named Chunker directory can still contain a pre-release
+        # (26.4 held Snapshot 8). Never overwrite verified vanilla release data.
+        stable = target / "version.json"
+        if stable.exists():
+            pinned = json.loads(stable.read_text(encoding="utf-8"))
+            if pinned.get("source", "").startswith("Mojang vanilla release") and (
+                data_version < pinned["data_version"] or metadata.get("name", version) != version
+            ):
+                print(f"keep {version}: upstream is {metadata.get('name')} ({data_version}), not the verified release")
+                continue
         target.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(compact(blocks), separators=(",", ":"), sort_keys=True)
         output = target / "blocks.json.gz"

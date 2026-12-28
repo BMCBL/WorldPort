@@ -587,7 +587,7 @@ fn find_full_chunk(world: &JavaWorld, dimension: JeDimension) -> Result<(i32, i3
             let Ok(decoded) = je_nbt::decode(&payload) else {
                 continue;
             };
-            let status = decoded.tag.get_str("Status").unwrap_or_default();
+            let status = worldport_core::je::chunk::generation_status(&decoded.tag).unwrap_or_default();
             if status.ends_with("full") {
                 return Ok((
                     region_x * 32 + i32::from(local_x),
