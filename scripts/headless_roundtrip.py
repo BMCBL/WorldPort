@@ -20,7 +20,13 @@ MARKERS = [(-17, 80, -1, "emerald_block"), (16, 81, 16, "gold_block"),
            (0, 82, 0, "diamond_block"), (2, 82, 0, "oak_log[axis=x]")]
 
 
-def run_server(args, root, world, verify):
+# Independent Bedrock LevelDB fixture (not produced by Java/WorldPort).
+BEDROCK_MARKERS = [(-513, 70, 33, "emerald_block"), (-512, -22, 32, "gold_block"),
+                   (-514, 119, 34, "gold_block"), (-512, 70, 33, "stone"),
+                   (-513, 71, 33, "air")]
+
+
+def run_server(args, root, world, verify, markers=MARKERS, check_spawn=False):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -61,7 +67,7 @@ def run_server(args, root, world, verify):
         raise RuntimeError(f"Vanilla did not report {needle}: {tail}")
     try:
         until('Done (', 220)
-        for i, (x, y, z, block) in enumerate(MARKERS):
+        for i, (x, y, z, block) in enumerate(markers):
             send(f"forceload add {x} {z}")
             token = f"WP_VERIFIED_{i}"
             for attempt in range(12):
@@ -74,6 +80,12 @@ def run_server(args, root, world, verify):
                 except RuntimeError:
                     if attempt == 11:
                         raise
+        if check_spawn:
+            # A dedicated server's command source is at its *actual* world spawn.
+            # Check the server-relative block underfoot rather than probing only
+            # absolute locations (which can pass with a broken level.dat).
+            send("execute if block ~ ~-1 ~ minecraft:emerald_block run say WP_SPAWN_VALID")
+            until("[Server] WP_SPAWN_VALID", 5)
         send("save-all flush")
         until("Saved the game")
         send("stop")
@@ -96,12 +108,28 @@ def main():
     route.add_argument("--native-abi", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--java", default="java")
     parser.add_argument("--version", required=True)
+    parser.add_argument("--bedrock-fixture", type=lambda p: Path(p).resolve(strict=True),
+                        help="start with an independent raw-v9 Bedrock fixture test executable")
     args = parser.parse_args()
     if "eula=true" not in args.eula.read_text().lower().splitlines():
         parser.error("Supply an existing, explicitly accepted server EULA.")
     with tempfile.TemporaryDirectory(prefix="worldport-roundtrip-") as path:
         root = Path(path)
         shutil.copyfile(args.eula, root / "eula.txt")
+        if args.bedrock_fixture:
+            env = dict(os.environ, WORLDPORT_HEADLESS_ROOT=str(root))
+            subprocess.run([args.bedrock_fixture, "--exact", "--ignored", "create_headless_bedrock_fixture"],
+                           env=env, check=True, timeout=60)
+            if args.native_abi:
+                env.update(WORLDPORT_HEADLESS_DIRECTION="java", WORLDPORT_HEADLESS_VERSION=args.version)
+                subprocess.run([args.native_abi, "--ignored", "--exact", "vanilla_headless_conversion", "--nocapture"],
+                               env=env, check=True, timeout=300)
+            else:
+                subprocess.run([args.converter, "convert", root / "bedrock", root / "roundtrip",
+                                "--to", "java", "--target-version", args.version], check=True, timeout=300)
+            run_server(args, root, "roundtrip", True, BEDROCK_MARKERS, True)
+            print("Vanilla Bedrock-first: 5/5 block probes; world spawn stands on the original emerald block.")
+            return
         run_server(args, root, "original", False)
         print("Vanilla original: 4/4 marker blocks.", flush=True)
         for src, dst, edition, extra in [("original", "bedrock", "bedrock", []),

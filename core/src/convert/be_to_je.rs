@@ -3,6 +3,8 @@
 //! Milestone M2 covers terrain, biomes, block entities (raw passthrough) and
 //! `level.dat`. Entities, players, maps and ticks follow in M3.
 
+mod spawn;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -198,19 +200,6 @@ pub fn convert(
     }
     report.end_stage();
 
-    report.begin_stage("level.dat");
-    options.report(Progress::new("level.dat", 0, None));
-    write_java_level(
-        &plan.target,
-        &world,
-        &level_name,
-        local_player,
-        plan,
-        &target,
-        &mut report,
-    )?;
-    report.end_stage();
-
     report.begin_stage("chunk-index");
     // One key scan for every dimension; filtering three times would walk the
     // whole database three times.
@@ -325,6 +314,19 @@ pub fn convert(
     }
     report.end_stage();
     crate::convert::profile::report(&profile_totals.snapshot());
+
+    report.begin_stage("level.dat");
+    options.report(Progress::new("level.dat", 0, None));
+    write_java_level(
+        &plan.target,
+        &world,
+        &level_name,
+        local_player,
+        plan,
+        &target,
+        &mut report,
+    )?;
+    report.end_stage();
 
     report.begin_stage("structures");
     options.report(Progress::new("structures", 0, None));
@@ -1396,11 +1398,26 @@ fn write_java_level(
         io_result(&data_dir, std::fs::create_dir_all(&data_dir))?;
     }
 
-    let spawn = [
+    let mut spawn = [
         level.root.get_int("SpawnX").unwrap_or(0) as i32,
         level.root.get_int("SpawnY").unwrap_or(64) as i32,
         level.root.get_int("SpawnZ").unwrap_or(0) as i32,
     ];
+    // Bedrock's documented default 32767 is a request to find terrain; it
+    // is not a Java spawn Y. Query output terrain, after all writers finish.
+    // This also respects the selected conversion options and pruning policy.
+    if !(-64..320).contains(&spawn[1]) {
+        let requested = spawn;
+        if let Some(resolved) = spawn::resolve_dynamic_spawn(world_root, target, requested)? {
+            spawn = resolved;
+            report.warn(WarningCode::Notice, "dynamic-world-spawn",
+                format!("Bedrock automatic spawn {requested:?} resolved to Java terrain at {spawn:?}"));
+        } else {
+            spawn[1] = 64;
+            report.warn(WarningCode::Lossy, "dynamic-spawn-no-ground",
+                format!("No converted terrain within 8 blocks of {requested:?}; preserved X/Z and used Y=64; verify the spawn before playing"));
+        }
+    }
     let difficulty = match level.root.get_int("Difficulty").unwrap_or(2) {
         0 => "peaceful",
         1 => "easy",
@@ -1511,7 +1528,9 @@ fn write_java_level(
         );
     }
 
-    if target.split_data {
+    // WorldSpawnDataFix migrated the coordinate fields in schema 4548
+    // (1.21.9), before 26.1 split world data into multiple files.
+    if target.data_version >= 4548 {
         root.insert(
             "spawn".to_string(),
             compound([
@@ -1521,6 +1540,13 @@ fn write_java_level(
                 ("dimension", tag_string("minecraft:overworld")),
             ]),
         );
+    } else {
+        root.insert("SpawnX".to_string(), NbtTag::Int(spawn[0]));
+        root.insert("SpawnY".to_string(), NbtTag::Int(spawn[1]));
+        root.insert("SpawnZ".to_string(), NbtTag::Int(spawn[2]));
+        root.insert("SpawnAngle".to_string(), NbtTag::Float(0.0));
+    }
+    if target.split_data {
         root.insert(
             "difficulty_settings".to_string(),
             compound([
@@ -1530,10 +1556,6 @@ fn write_java_level(
             ]),
         );
     } else {
-        root.insert("SpawnX".to_string(), NbtTag::Int(spawn[0]));
-        root.insert("SpawnY".to_string(), NbtTag::Int(spawn[1]));
-        root.insert("SpawnZ".to_string(), NbtTag::Int(spawn[2]));
-        root.insert("SpawnAngle".to_string(), NbtTag::Float(0.0));
         root.insert(
             "Difficulty".to_string(),
             NbtTag::Int(match difficulty {

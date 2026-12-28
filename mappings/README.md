@@ -80,3 +80,8 @@ test. Supply your server JAR, Java and a previously accepted EULA. The test uses
 new temporary world, a loopback-only server and real block assertions, including
 a non-default log axis. Pass the native ABI test executable for the launcher's
 converter path, or the CLI executable for the command-line path.
+
+Pass `--bedrock-fixture <bedrock_spawn integration-test executable>` to start
+with an independent raw Bedrock v9 LevelDB instead of a Java-generated world.
+The vanilla server verifies the spawn-relative block and five absolute block
+probes (including a negative vertical section and a region boundary).

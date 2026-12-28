@@ -24,6 +24,8 @@ jobs:
         run: cargo test --locked -p worldport-core --lib convert::archive::tests
       - name: Verify heightmap and coordinate encoding
         run: cargo test --locked -p worldport-core --lib convert::be_to_je::tests
+      - name: Verify Bedrock-first terrain and versioned world spawns
+        run: cargo test --locked -p worldport-core --test bedrock_spawn
       - name: Verify every bundled Java Palette and NBT version
         run: cargo test --locked -p worldport-core --test version_matrix -- --nocapture
 
