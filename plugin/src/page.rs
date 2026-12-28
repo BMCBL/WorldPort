@@ -1,194 +1,184 @@
 //! Tool-page rendering for the converter.
 
 use bmcbl_plugin_api::prelude::*;
-use bmcbl_plugin_api::{ButtonNode, Container, InputNode, TextNode, TextSizeToken};
+use bmcbl_plugin_api::{Container, TextNode, TextSizeToken};
 
 use worldport_protocol::{ReportSummary, WorldInfo};
 
-use super::{Native, State, PAGE_ID};
+use super::{CONTENT, Native, PAGE_ID, State};
 
 pub(super) fn render(state: &State, page_id: &str) -> ViewTree {
+    let mut page = stack().gap(16);
     if page_id != PAGE_ID {
-        return View::column().full_width().finish();
-    }
-    let mut page = View::column().full_width().gap(12).padding(0);
-    page = page.child(header(state));
-    if !state.native_ready() {
-        // Without the native component nothing on this page can work: the sandbox
-        // has no filesystem access, so every control below would only be decoration
-        // that fails on click. Show the one action that matters instead.
-        page = page.child(native_setup(state));
-        if let Some(feedback) = feedback(state) {
-            page = page.child(feedback);
-        }
-        if !state.log.is_empty() {
-            page = page.child(log_panel(state));
-        }
         return page.finish();
     }
-    // Conversion settings cannot change while a native job is active.
-    // Keep the active task and cancellation visible instead of dead controls.
-    if state.running {
-        page = page.child(progress_panel(state));
-        if state.problem.is_some() && let Some(feedback) = feedback(state) {
-            page = page.child(feedback);
-        }
-        if state.show_log && !state.log.is_empty() {
-            page = page.child(log_panel(state));
-        }
-        return page.finish();
-    }
-    page = page
-        .child(source_panel(state))
-        .child(target_panel(state))
-        .child(content_panel(state));
-    if state.show_advanced {
-        page = page.child(advanced_panel(state));
-    }
-    page = page.child(actions(state));
-    if state.running || !state.stage.is_empty() {
-        page = page.child(progress_panel(state));
+    page = if !state.native_ready() {
+        page.child(bmcbl_plugin_api::form_group("转换组件", [native_setup(state).into()]))
+    } else if state.running {
+        page.child(bmcbl_plugin_api::form_group("转换进度", [progress_panel(state)]))
+    } else {
+        page.child(bmcbl_plugin_api::form_group("存档转换", [paths(state).into()]))
+            .child(bmcbl_plugin_api::form_group("转换选项", [options(state).into()]))
+    };
+    if let Some(problem) = &state.problem {
+        page = page.child(text(problem, ThemeToken::Danger, true, true));
+    } else if let Some(note) = &state.message
+        && !state.running
+    {
+        page = page.child(detail(note));
     }
     if let Some(report) = &state.report {
-        page = page.child(report_panel(state, report));
-    }
-    if let Some(feedback) = feedback(state) {
-        page = page.child(feedback);
+        page = page
+            .child(ViewNode::Separator)
+            .child(report_panel(state, report));
     }
     if !state.log.is_empty() {
-        page = page.child(compact_action(
-            if state.show_log { "收起日志" } else { "查看日志" },
-            "show-log", ThemeToken::SecondaryText,
-        ));
+        let label = if state.show_log {
+            "收起日志"
+        } else {
+            "查看日志"
+        };
+        page = page.child(View::secondary_button(label, "show-log"));
         if state.show_log {
-            page = page.child(log_panel(state));
+            for line in state.log.iter().rev().take(6) {
+                page = page.child(detail(line));
+            }
         }
     }
     page.finish()
 }
 
-fn header(state: &State) -> View {
-    let status = match &state.native {
-        Native::Ready(_) => ("原生组件已就绪", ThemeToken::Accent),
-        Native::Resolving(_) => ("正在识别宿主平台", ThemeToken::SecondaryText),
-        Native::FetchingRegistry(_) | Native::FetchingRelease(_) => {
-            ("正在查找原生组件", ThemeToken::SecondaryText)
-        }
-        Native::Downloading { .. } => ("正在下载原生组件", ThemeToken::SecondaryText),
-        Native::Installing { .. } => ("正在安装原生组件", ThemeToken::SecondaryText),
-        Native::Loading(_) => ("正在加载原生组件", ThemeToken::SecondaryText),
-        Native::Creating(..) => ("正在创建会话", ThemeToken::SecondaryText),
-        Native::Missing if state.install_required => ("等待安装或授权", ThemeToken::SecondaryText),
-        Native::Missing if state.digest.is_some() || state.platform.is_none() => {
-            ("原生组件待加载", ThemeToken::SecondaryText)
-        }
-        Native::Missing => ("原生组件未配置", ThemeToken::Danger),
-    };
-    row()
-        .full_width()
-        .child(title("世界转换"))
-        .child(spacer(8))
-        .child(text(status.0, status.1, false, false))
-        .finish_view()
-}
-
-fn source_panel(state: &State) -> View {
-    let mut body = panel().child(heading("folder", "1. 选择源存档"));
-    body = body.child(
-        row()
-            .full_width()
-            .child(View::node(ViewNode::Input(InputNode {
-                value: state.source.clone(),
-                placeholder: "选择或输入世界文件夹路径".into(),
-                action_id: "source-input".into(),
-                action_value: None,
-                style: ViewStyle {
-                    text_size: TextSizeToken::Small,
-                    full_width: true,
-                    ..default_style()
-                },
-            })))
-            .child(compact_action("浏览…", "browse-source", ThemeToken::Accent)),
-    );
-    if state.detecting {
-        body = body.child(detail("正在读取世界信息…"));
+fn paths(state: &State) -> Container {
+    let java = state.java_target();
+    let mut output_actions = row()
+        .child(View::secondary_button("选择目录…", "browse-target"))
+        .child(View::secondary_button("导出 ZIP…", "browse-zip"));
+    if !java {
+        output_actions = output_actions.child(View::secondary_button("导出 MCWORLD…", "browse-mcworld"));
+    }
+    let mut body = stack()
+        .child(heading("源存档"))
+        .child(row().full_width()
+            .child(View::input(&state.source, "世界文件夹或 level.dat", "source-input"))
+            .child(View::secondary_button("浏览…", "browse-source")))
+        .child(heading("保存到"))
+        .child(View::input(&state.target, "选择新的输出目录或文件", "target-input"))
+        .child(output_actions);
+    body = if state.detecting {
+        body.child(detail("正在读取存档信息…"))
     } else if let Some(info) = &state.info {
-        body = body.child(world_summary(info));
-    } else if state.detect_error.is_some() {
-        body = body.child(row().full_width()
-            .child(detail("未识别到有效存档"))
-            .child(compact_action("重试", "detect", ThemeToken::SecondaryText)));
+        body.child(world_summary(info))
+    } else if let Some(error) = &state.detect_error {
+        body.child(
+            row()
+                .full_width()
+                .child(text(error, ThemeToken::Danger, false, true))
+                .child(View::secondary_button("重试", "detect")),
+        )
     } else {
-        body = body.child(detail("支持存档目录或 level.dat 文件路径，自动识别版本。"));
-    }
-    body.finish_view()
-}
-
-fn target_panel(state: &State) -> View {
-    let java_target = match state.direction.as_str() {
-        "bedrock" => false,
-        "java" => true,
-        _ => state.info.as_ref().is_none_or(|info| info.edition == "bedrock"),
+        body.child(detail("选择存档后会自动识别游戏版本。"))
     };
-    let mut body = panel().child(heading("settings", "2. 设置目标存档"));
     body = body.child(
         row()
             .full_width()
-            .child(View::node(ViewNode::Input(InputNode {
-                value: state.target.clone(),
-                placeholder: "目录、.zip 或 .mcworld 文件路径".into(),
-                action_id: "target-input".into(),
-                action_value: None,
-                style: ViewStyle {
-                    text_size: TextSizeToken::Small,
-                    full_width: true,
-                    ..default_style()
-                },
-            })))
-            .child(compact_action("目录…", "browse-target", ThemeToken::Accent)),
-    );
-    let mut formats = row().full_width()
-        .child(compact_action("保存 ZIP…", "browse-zip", ThemeToken::SecondaryText));
-    if !java_target {
-        formats = formats.child(compact_action("保存 MCWORLD…", "browse-mcworld", ThemeToken::SecondaryText));
-    }
-    body = body.child(formats);
-    body = body.child(
-        row()
-            .full_width()
-            .child(View::node(select(
-                "方向",
+            .child(View::select(
+                "转换方向",
                 "direction",
                 [
-                    option("自动（转成另一版本）", ""),
-                    option("转成 Java", "java"),
-                    option("转成基岩版", "bedrock"),
+                    option("自动转为另一版本", ""),
+                    option("转为 Java 版", "java"),
+                    option("转为基岩版", "bedrock"),
                 ],
-                Some(state.direction.clone()),
-            )))
-            .child(View::node(select(
+                Some(&state.direction),
+            ))
+            .child(View::select(
                 "目标版本",
                 "version",
-                version_options(java_target),
-                Some(state.version.clone()),
-            ))),
+                version_options(java),
+                Some(&state.version),
+            )),
     );
-    body = body.child(detail(if java_target { "目录须为空；ZIP 文件须尚未存在。" } else { "目录须为空；ZIP 或 MCWORLD 文件须尚未存在。" }));
-    if !java_target {
-        body = body.child(detail("基岩版目标目前固定写 1.26.60 方块状态。"));
+    let mut actions = row().full_width().child(detail(if java {
+        "请选择空目录或新建 ZIP 文件。"
+    } else {
+        "请选择空目录或新建 ZIP、MCWORLD 文件。方块状态按基岩版 1.26.60 写入。"
+    }));
+    if state.can_start() {
+        actions = actions.child(View::button("开始转换", "start"));
     }
-    body.finish_view()
+    body.child(actions)
+}
+
+fn options(state: &State) -> Container {
+    let mut features = state.features;
+    if !state.show_advanced {
+        return stack().child(detail("默认转换地形、实体、玩家和地图等内容。"))
+            .child(View::secondary_button("调整转换内容与性能", "advanced"));
+    }
+    let mut body = stack();
+    // Three flexible columns need one wrapper each; nine single-control
+    // wrappers inflate the host layout and the Wasm response.
+    let mut grid = row().full_width();
+    for offset in 0..3 {
+        let mut column = stack();
+        for &(id, label, field) in CONTENT.iter().skip(offset).step_by(3) {
+            column = column.child(View::checkbox(label, *field(&mut features), id));
+        }
+        grid = grid.child(column);
+    }
+    body = body.child(grid);
+    body = body.child(View::secondary_button(
+        if state.show_advanced {
+            "收起高级选项"
+        } else {
+            "高级选项"
+        },
+        "advanced",
+    ));
+    if state.show_advanced {
+        body = body
+            .child(detail(
+                "种子与规则来自 level.dat。计划刻包含事件，村庄兴趣点包括床、工作站和集合点。",
+            ))
+            .child(View::select(
+                "并行线程",
+                "jobs",
+                [
+                    option("自动（全部核心）", "0"),
+                    option("1", "1"),
+                    option("2", "2"),
+                    option("4", "4"),
+                    option("8", "8"),
+                    option("16", "16"),
+                ],
+                Some(state.jobs.to_string()),
+            ))
+            .child(View::select(
+                "压缩级别",
+                "compression",
+                [
+                    option("1（最快）", "1"),
+                    option("3", "3"),
+                    option("6（默认）", "6"),
+                    option("9（最小）", "9"),
+                ],
+                Some(state.compression.to_string()),
+            ));
+    }
+    body
 }
 
 fn version_options(java_target: bool) -> Vec<SelectOption> {
     if java_target {
         vec![
-            option("默认（最新 26.2）", ""),
+            option("默认（最新支持版本）", ""),
             option("1.20.6", "1.20.6"),
             option("1.21.4", "1.21.4"),
             option("1.21.8", "1.21.8"),
             option("26.1", "26.1"),
             option("26.2", "26.2"),
+            option("26.3", "26.3"),
+            option("26.4", "26.4"),
         ]
     } else {
         vec![option("默认（1.26.60）", "")]
@@ -197,7 +187,11 @@ fn version_options(java_target: bool) -> Vec<SelectOption> {
 
 /// Compact list item: original world icon, display name and actual edition/version.
 fn world_summary(info: &WorldInfo) -> View {
-    let edition = if info.edition == "java" { "Java 版" } else { "基岩版" };
+    let edition = if info.edition == "java" {
+        "Java 版"
+    } else {
+        "基岩版"
+    };
     // An empty source uses the same fixed thumbnail slot as a real icon.
     let icon = View::node(image_options(
         // Old native modules may still return a large PNG. Keep the page
@@ -209,171 +203,77 @@ fn world_summary(info: &WorldInfo) -> View {
         },
         "世界图标",
         ImageOptions::new()
-            .height(40).min_height(40).max_height(40)
-            .aspect_ratio(1, 1).corner_radius(6)
-            .fallback("世界").fit(ImageFit::Cover),
+            .height(40)
+            .min_height(40)
+            .max_height(40)
+            .aspect_ratio(1, 1)
+            .corner_radius(6)
+            .fallback("世界")
+            .fit(ImageFit::Cover),
     ));
     // This is inline metadata inside the source panel, not another card.
     // Container::new defaults to 24 px padding; explicitly clear it on the
     // text column so it cannot inflate the row by another 48 px.
-    row().full_width().gap(10).padding(0)
+    row()
+        .full_width()
+        .gap(10)
+        .padding(0)
         .child(icon)
-        .child(View::column().full_width().padding(0).gap(2).align(Align::Start)
-            .child(text(info.level_name.clone(), ThemeToken::PrimaryText, true, true))
-            .child(View::node(ViewNode::Text(TextNode {
-                text: bounded_text(format!("{edition} · {}", info.version)),
-                style: ViewStyle {
-                    color: Some(ThemeToken::SecondaryText),
-                    text_size: TextSizeToken::Small,
-                    full_width: true,
-                    ..default_style()
-                },
-            }))))
-        .finish_view()
-}
-
-fn content_panel(state: &State) -> View {
-    let features = &state.features;
-    let mut body = panel().child(heading("star", "3. 转换内容"));
-    body = body.child(
-        row()
-            .full_width()
-            .child(View::node(checkbox("方块", features.blocks, "feature-blocks")))
-            .child(View::node(checkbox(
-                "方块实体",
-                features.block_entities,
-                "feature-block-entities",
-            )))
-            .child(View::node(checkbox("实体 + NBT", features.entities, "feature-entities"))),
-    );
-    body = body.child(
-        row()
-            .full_width()
-            .child(View::node(checkbox("生物群系", features.biomes, "feature-biomes")))
-            .child(View::node(checkbox("玩家", features.players, "feature-players")))
-            .child(View::node(checkbox("地图", features.maps, "feature-maps"))),
-    );
-    body = body.child(
-        row()
-            .full_width()
-            .child(View::node(checkbox(
-                "level.dat（种子/规则）",
-                features.level_dat,
-                "feature-level-dat",
-            )))
-            .child(View::node(checkbox(
-                "计划刻 / 事件",
-                features.ticks,
-                "feature-ticks",
-            ))),
-    );
-    body = body.child(row().full_width().child(View::node(checkbox(
-        "村庄兴趣点（床 / 工作站 / 集合点）",
-        features.village_interests,
-        "feature-village-interests",
-    ))));
-    body = body.child(compact_action(
-        if state.show_advanced {
-            "收起高级选项"
-        } else {
-            "高级选项"
-        },
-        "advanced",
-        ThemeToken::SecondaryText,
-    ));
-    body.finish_view()
-}
-
-fn advanced_panel(state: &State) -> View {
-    panel()
-        .child(heading("settings", "高级"))
         .child(
-            row()
+            View::column()
                 .full_width()
-                .child(View::node(select(
-                    "并行线程",
-                    "jobs",
-                    [
-                        option("自动（全部核心）", "0"),
-                        option("1", "1"),
-                        option("2", "2"),
-                        option("4", "4"),
-                        option("8", "8"),
-                        option("16", "16"),
-                    ],
-                    Some(state.jobs.to_string()),
-                )))
-                .child(View::node(select(
-                    "压缩级别",
-                    "compression",
-                    [
-                        option("1（最快）", "1"),
-                        option("3", "3"),
-                        option("6（默认）", "6"),
-                        option("9（最小）", "9"),
-                    ],
-                    Some(state.compression.to_string()),
-                ))),
+                .padding(0)
+                .gap(2)
+                .align(Align::Start)
+                .child(text(
+                    info.level_name.clone(),
+                    ThemeToken::PrimaryText,
+                    true,
+                    true,
+                ))
+                .child(View::node(ViewNode::Text(TextNode {
+                    text: bounded_text(format!("{edition} · {}", info.version)),
+                    style: ViewStyle {
+                        color: Some(ThemeToken::SecondaryText),
+                        text_size: TextSizeToken::Small,
+                        full_width: true,
+                        ..default_style()
+                    },
+                }))),
         )
         .finish_view()
-}
-
-fn actions(state: &State) -> View {
-    let mut body = row().full_width();
-    if state.running {
-        body = body.child(compact_action("取消转换", "cancel", ThemeToken::Danger));
-    } else {
-        if state.info.is_none() || state.detecting || state.target.trim().is_empty() {
-            body = body.child(detail("选择源存档和输出路径后即可开始转换。"));
-        } else {
-            body = body.child(View::node(button("开始转换", "start")));
-        }
-    }
-    if state.report.is_some() {
-        body = body.child(compact_action(
-            "打开输出位置",
-            "open-output",
-            ThemeToken::SecondaryText,
-        ));
-    }
-    body.finish_view()
 }
 
 fn progress_panel(state: &State) -> View {
     let stage = stage_label(&state.stage);
     let total = (state.total > 0).then_some(state.total);
-    let percent = if state.total > 0 {
-        // Integer maths avoids a float round trip for a percentage that is only
-        // ever shown, never compared.
-        Some((state.done.saturating_mul(100) / state.total).min(100))
+    let action = if state.message.as_deref() == Some("正在取消…") {
+        detail("正在取消…")
     } else {
-        None
+        View::secondary_button("取消转换", "cancel")
     };
-    let mut body = panel().child(
-        row().full_width()
-            .child(text("转换进度", ThemeToken::PrimaryText, true, true))
-            .child(compact_action(
-                if state.message.as_deref() == Some("正在取消…") { "正在取消…" } else { "取消转换" },
-                "cancel", ThemeToken::Danger,
-            )),
-    );
+    let mut body = stack().child(row().full_width().child(heading("正在转换")).child(action));
     let mut bar = progress(
         if let Some(total) = total {
             format!("{stage} · {} / {total}", state.done)
         } else {
             stage.to_string()
         },
-        state.done, total,
+        state.done,
+        total,
     );
     if let ViewNode::Progress(node) = &mut bar {
         node.style.full_width = true;
     }
     body = body.child(View::node(bar));
-    if let Some(percent) = percent {
+    if let Some(total) = total {
+        let percent = (u128::from(state.done) * 100 / u128::from(total)).min(100);
         body = body.child(text(format!("{percent}%"), ThemeToken::Accent, true, false));
     }
     let mut facts = Vec::new();
-    if state.stage == "terrain" && let Some(rate) = state.stage_rate {
+    if state.stage == "terrain"
+        && let Some(rate) = state.stage_rate
+    {
         facts.push(format!("{rate:.0} 区块/秒"));
     }
     facts.push(format!("已用 {}", duration_text(state.elapsed_ms)));
@@ -382,15 +282,14 @@ fn progress_panel(state: &State) -> View {
     }
     body.child(detail(facts.join(" · ")))
         .child(detail("转换期间可以离开本页，任务会继续。"))
-        .child(compact_action(
-            if state.show_log { "收起日志" } else { "查看日志" },
-            "show-log", ThemeToken::SecondaryText,
-        ))
         .finish_view()
 }
 
 /// Renders milliseconds the way a person reads them.
 fn duration_text(ms: u64) -> String {
+    if ms > 0 && ms < 1000 {
+        return "不到 1 秒".into();
+    }
     let seconds = ms / 1000;
     if seconds < 60 {
         format!("{seconds} 秒")
@@ -422,7 +321,12 @@ fn stage_label(stage: &str) -> &str {
 }
 
 fn report_panel(state: &State, report: &ReportSummary) -> View {
-    let mut body = panel().child(heading("plug", "转换结果"));
+    let mut body = stack().child(
+        row()
+            .full_width()
+            .child(heading("上次转换结果"))
+            .child(View::secondary_button("打开输出位置", "open-output")),
+    );
     body = body.child(detail(format!(
         "{} → {} · 用时 {:.1} 秒 · 区块 {} · 方块 {}",
         report.source_version,
@@ -447,122 +351,83 @@ fn report_panel(state: &State, report: &ReportSummary) -> View {
         }
         body = rows;
         if state.warnings.len() > 5 {
-            body = body.child(detail(format!("另有 {} 条警告未在此处展开", state.warnings.len() - 5)));
+            body = body.child(detail(format!(
+                "另有 {} 条警告未在此处展开",
+                state.warnings.len() - 5
+            )));
         }
     }
     body.finish_view()
 }
 
-fn feedback(state: &State) -> Option<View> {
-    if state.problem.is_none() && state.message.is_none() {
-        return None;
-    }
-    let mut body = panel().background(ThemeToken::Surface);
-    if let Some(problem) = &state.problem {
-        body = body.child(text(problem.clone(), ThemeToken::Danger, false, true));
-    }
-    if let Some(message) = &state.message {
-        body = body.child(detail(message.clone()));
-    }
-    Some(body.finish_view())
+fn native_setup(state: &State) -> Container {
+    let mut body = stack();
+    let status = match state.native {
+        Native::Missing => {
+            body = body
+                .child(detail(
+                    "转换在本机完成。首次使用时，请在 BMCBL 中校验并授权安装。",
+                ))
+                .child(
+                    row()
+                        .child(View::button(
+                            if state.problem.is_some() {
+                                "重新安装"
+                            } else {
+                                "下载并安装"
+                            },
+                            "install-native",
+                        ))
+                        .child(View::secondary_button(
+                            if state.show_advanced {
+                                "收起"
+                            } else {
+                                "已有组件"
+                            },
+                            "advanced",
+                        )),
+                );
+            if state.show_advanced {
+                body = body
+                    .child(detail("只加载已在 BMCBL 中授权的组件，留空恢复内置摘要。"))
+                    .child(
+                        row()
+                            .full_width()
+                            .child(View::input(
+                                &state.digest_input,
+                                "SHA-256（64 位十六进制）",
+                                "digest-input",
+                            ))
+                            .child(View::secondary_button("保存并加载", "save-digest")),
+                    );
+            }
+            return body;
+        }
+        Native::Installing { .. } => "正在校验组件，请在 BMCBL 中确认安装…",
+        Native::Loading(_) | Native::Creating(..) => "正在加载已授权的组件…",
+        Native::Downloading { .. } => "正在下载组件…",
+        _ => "正在检查组件…",
+    };
+    body.child(detail(status))
 }
 
-fn native_setup(state: &State) -> View {
-    let busy = matches!(
-        state.native,
-        Native::Resolving(_)
-            | Native::FetchingRegistry(_)
-            | Native::FetchingRelease(_)
-            | Native::Downloading { .. }
-            | Native::Installing { .. }
-            | Native::Loading(_)
-            | Native::Creating(..)
-    );
-    let mut body = panel()
-        .background(ThemeToken::Surface)
-        .child(heading("alert", if busy { "准备原生转换组件" } else { "安装原生转换组件" }));
-    if !busy {
-        body = body.child(detail(
-            "首次使用或组件版本变化时，需要校验并授权安装。已授权的相同组件会在下次启动时自动恢复。",
-        ));
-    }
-    // The one action that matters while nothing is installed.
-    if busy {
-        body = body.child(detail(match &state.native {
-            Native::Installing { .. } => "正在校验组件或等待 BMCBL 授权确认…",
-            Native::Loading(_) => "正在加载已授权的原生组件…",
-            _ => "正在准备原生组件…",
-        }));
-    } else {
-        body = body.child(compact_action(
-            if state.install_required { "重新校验并授权安装" } else { "安装并授权" },
-            "install-native",
-            ThemeToken::Accent,
-        ));
-    }
-    if state.show_advanced {
-        // Only reachable from the advanced panel, which is hidden until the
-        // component is ready; kept for a build whose library has no registry entry.
-        body = body.child(detail("手动填写组件的 SHA-256：")).child(
-            row()
-                .full_width()
-                .child(View::node(ViewNode::Input(InputNode {
-                    value: state.digest_input.clone(),
-                    placeholder: "64 位十六进制摘要".into(),
-                    action_id: "digest-input".into(),
-                    action_value: None,
-                    style: ViewStyle {
-                        text_size: TextSizeToken::Small,
-                        full_width: true,
-                        ..default_style()
-                    },
-                })))
-                .child(compact_action("保存", "save-digest", ThemeToken::Accent)),
-        );
-    }
-    body.finish_view()
-}
-
-fn log_panel(state: &State) -> View {
-    let mut body = panel().child(heading("activity", "日志"));
-    for line in state.log.iter().rev().take(6) {
-        body = body.child(detail(line.clone()));
-    }
-    body.finish_view()
-}
-
-// ── helpers ────────────────────────────────────────────────────────────────
-
-fn panel() -> Container {
-    View::column()
-        .full_width()
-        .gap(10)
-        .padding(12)
-        .corner_radius(8)
-        .background(ThemeToken::Surface)
+fn stack() -> Container {
+    View::column().full_width().padding(0).gap(12)
 }
 
 fn row() -> Container {
     View::row().padding(0).gap(8).align(Align::Center)
 }
 
-fn heading(icon_name: &str, label: &str) -> View {
-    row()
-        .child(View::node(bmcbl_plugin_api::icon(icon_name)))
-        .child(View::node(title(label)))
-        .finish_view()
+fn heading(label: &str) -> View {
+    text(label, ThemeToken::PrimaryText, true, true)
 }
 
 fn detail(value: impl Into<String>) -> View {
     text(value, ThemeToken::SecondaryText, false, true)
 }
 
-fn text(
-    value: impl Into<String>,
-    color: ThemeToken,
-    emphasis: bool,
-    full_width: bool,
-) -> View {
+fn text(value: impl Into<String>, color: ThemeToken, emphasis: bool, full_width: bool) -> View {
     View::node(ViewNode::Text(TextNode {
         text: bounded_text(value.into()),
         style: ViewStyle {
@@ -587,20 +452,6 @@ fn bounded_text(mut value: String) -> String {
     }
     value
 }
-
-fn compact_action(label: &str, action: &str, color: ThemeToken) -> View {
-    View::node(ViewNode::Button(ButtonNode {
-        label: label.into(),
-        action_id: action.into(),
-        action_value: None,
-        style: ViewStyle {
-            color: Some(color),
-            text_size: TextSizeToken::Small,
-            ..default_style()
-        },
-    }))
-}
-
 
 #[cfg(test)]
 mod tests {

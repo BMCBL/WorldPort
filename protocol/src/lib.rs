@@ -349,7 +349,13 @@ pub fn decode_command(bytes: &[u8]) -> Result<Command, postcard::Error> {
 
 /// Encodes an event batch for `read_events`.
 pub fn encode_batch(batch: &EventBatch) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(batch)
+    encode_events(batch.gap, &batch.events)
+}
+
+/// Encode a borrowed queue prefix without cloning icons, reports or warnings.
+/// Postcard encodes the two fields in declaration order, without field names.
+pub fn encode_events(gap: bool, events: &[SequencedEvent]) -> Result<Vec<u8>, postcard::Error> {
+    postcard::to_allocvec(&(gap, events))
 }
 
 /// Decodes an event batch inside the WebAssembly module.
@@ -398,6 +404,11 @@ mod tests {
             }],
         };
         let bytes = encode_batch(&batch).expect("encode");
+        assert_eq!(
+            bytes,
+            postcard::to_allocvec(&batch).unwrap(),
+            "unchanged wire format"
+        );
         assert_eq!(decode_batch(&bytes).expect("decode"), batch);
     }
 }

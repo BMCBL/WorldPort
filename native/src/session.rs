@@ -21,8 +21,8 @@ use worldport_core::convert::{
 use worldport_core::error::{Result as CoreResult, WorldPortError};
 use worldport_core::report::ConversionReport as CoreReport;
 use worldport_protocol::{
-    Command, ConversionRequest, Edition, Event, EventBatch, Features, PruningPolicy, ReportSummary,
-    SequencedEvent, UnknownDataPolicy, WarningRow, decode_command, encode_batch,
+    Command, ConversionRequest, Edition, Event, Features, PruningPolicy, ReportSummary,
+    SequencedEvent, UnknownDataPolicy, WarningRow, decode_command, encode_events,
 };
 
 use crate::info::world_info;
@@ -85,13 +85,11 @@ impl Events {
         if pending.events.is_empty() && !pending.gap {
             return Ok(Vec::new());
         }
-        let mut count = pending.events.len().min(EVENTS_PER_BATCH);
+        let gap = pending.gap;
+        let events = pending.events.make_contiguous();
+        let mut count = events.len().min(EVENTS_PER_BATCH);
         loop {
-            let batch = EventBatch {
-                gap: pending.gap,
-                events: pending.events.iter().take(count).cloned().collect(),
-            };
-            let Ok(output) = encode_batch(&batch) else {
+            let Ok(output) = encode_events(gap, &events[..count]) else {
                 return Ok(Vec::new());
             };
             if output.len() > abi::MAX_EVENT_BATCH && count > 1 {
@@ -178,7 +176,10 @@ impl Session {
             return abi::OK;
         }
         let is_start = matches!(command, Command::Start { .. });
-        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if is_start {
             if active.is_some() {
                 return abi::BUSY;
@@ -202,7 +203,10 @@ impl Session {
 
     /// Requests cancellation of the running conversion.
     pub fn cancel(&self, request: u64) -> i32 {
-        let active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if *active == Some(request) {
             self.cancel.store(true, Ordering::Relaxed);
         }
@@ -249,15 +253,27 @@ fn run(
             let extension = if mcworld { "mcworld" } else { "zip" };
             let path = rfd::FileDialog::new()
                 .set_title("选择输出文件")
-                .add_filter(if mcworld { "Minecraft 基岩版地图包" } else { "ZIP 压缩包" }, &[extension])
+                .add_filter(
+                    if mcworld {
+                        "Minecraft 基岩版地图包"
+                    } else {
+                        "ZIP 压缩包"
+                    },
+                    &[extension],
+                )
                 .set_file_name(format!("world.{extension}"))
                 .save_file()
                 .map(|mut path| {
-                    if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) {
+                    if !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+                    {
                         path.set_extension(extension);
                     }
                     path.display().to_string()
-                }).unwrap_or_default();
+                })
+                .unwrap_or_default();
             events.publish(Event::Picked { path });
         }
         Command::Detect { path } => {
@@ -276,9 +292,7 @@ fn run(
         Command::Start { request } => start_conversion(events, state, cancel, active, request),
         Command::Cancel => {}
         Command::Snapshot => {
-            let snapshot = state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
             events.publish(Event::State {
                 running: snapshot.running,
                 stage: snapshot.stage.clone(),
@@ -291,7 +305,11 @@ fn run(
         Command::OpenOutput { path } => {
             let path = Path::new(&path);
             if path.is_file() {
-                open_folder(path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")));
+                open_folder(
+                    path.parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new(".")),
+                );
             } else {
                 open_folder(path);
             }
@@ -313,16 +331,14 @@ fn start_conversion(
         current.done = 0;
         current.total = 0;
         current.warnings.clear();
+        current.last_report = None;
     }
 
     let target_path = request.target.clone();
     let plan = build_plan(&request);
     events.publish(Event::Log {
         level: "info".to_string(),
-        message: format!(
-            "开始转换 {} → {}",
-            request.source, request.target
-        ),
+        message: format!("开始转换 {} → {}", request.source, request.target),
     });
     let started = Instant::now();
     let progress = progress_sink(events, state);
@@ -415,11 +431,10 @@ fn progress_sink(
         };
         let now = Instant::now();
         let same_stage = throttle.stage == progress.stage;
-        let complete = progress.total.is_some_and(|total| total > 0 && progress.done >= total);
-        if same_stage
-            && !complete
-            && now.duration_since(throttle.emitted_at) < PROGRESS_INTERVAL
-        {
+        let complete = progress
+            .total
+            .is_some_and(|total| total > 0 && progress.done >= total);
+        if same_stage && !complete && now.duration_since(throttle.emitted_at) < PROGRESS_INTERVAL {
             return;
         }
         if !same_stage {
@@ -453,7 +468,10 @@ fn progress_sink(
 }
 
 fn build_plan(request: &ConversionRequest) -> CoreResult<ConversionPlan> {
-    let mut plan = ConversionPlan::new(PathBuf::from(&request.source), PathBuf::from(&request.target));
+    let mut plan = ConversionPlan::new(
+        PathBuf::from(&request.source),
+        PathBuf::from(&request.target),
+    );
     plan.target_edition = request.target_edition.map(|edition| match edition {
         Edition::Bedrock => CoreEdition::Bedrock,
         Edition::Java => CoreEdition::Java,
@@ -541,4 +559,40 @@ fn open_folder(path: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     let program = "xdg-open";
     let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn retrying_a_short_buffer_after_overflow_keeps_gap_and_order() {
+        let events = Events::new(EventWake {
+            context: std::ptr::null_mut(),
+            notify: None,
+        });
+        for n in 0..=EVENTS {
+            events.publish(Event::Log {
+                level: "info".into(),
+                message: n.to_string(),
+            });
+        }
+        let need = events.read_batch(0).unwrap_err();
+        assert_eq!(events.read_batch(need - 1).unwrap_err(), need);
+        let mut next = 2;
+        loop {
+            let bytes = events.read_batch(abi::MAX_EVENT_BATCH).unwrap();
+            if bytes.is_empty() {
+                break;
+            }
+            let batch = worldport_protocol::decode_batch(&bytes).unwrap();
+            assert_eq!(batch.gap, next == 2);
+            assert_eq!(batch.events.len(), EVENTS_PER_BATCH);
+            for item in batch.events {
+                assert_eq!(item.sequence, next);
+                next += 1;
+            }
+        }
+        assert_eq!(next, EVENTS as u64 + 2);
+    }
 }

@@ -7,13 +7,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use bmcbl_plugin_api::app::{Job, download_verified};
+use self::updates::VERSION;
+use bmcbl_plugin_api::app::{Job, VerifiedDownload, download_verified};
 use bmcbl_plugin_api::native::{self, InstanceHandle, ModuleHandle, Platform, RequestId};
 use bmcbl_plugin_api::prelude::*;
-use self::updates::Component;
 use worldport_protocol::{
-    Command, ConversionRequest, Edition, Event, EventBatch, Features, PruningPolicy,
-    ReportSummary, WarningRow, WorldInfo, decode_batch, encode_command,
+    Command, ConversionRequest, Edition, Event, EventBatch, Features, PruningPolicy, ReportSummary,
+    WarningRow, WorldInfo, decode_batch, encode_command,
 };
 
 mod page;
@@ -43,11 +43,11 @@ enum Native {
     FetchingRelease(Job<String>),
     /// Downloading the component BMCBL will verify and install.
     Downloading {
-        component: Component,
+        digest: String,
         job: Job<String>,
     },
     Installing {
-        component: Component,
+        digest: String,
         job: Job<()>,
     },
     Loading(Job<ModuleHandle>),
@@ -61,6 +61,7 @@ enum Browse {
     Target,
 }
 
+#[derive(Default)]
 struct State {
     native: Native,
     platform: Option<Platform>,
@@ -84,8 +85,7 @@ struct State {
     stage: String,
     done: u64,
     total: u64,
-    /// Stages that already reported and then moved on.
-    finished_stages: Vec<String>,
+
     /// Milliseconds since the conversion started, as reported by the kernel.
     elapsed_ms: u64,
     /// Estimated milliseconds left in the current stage; `0` when unknown.
@@ -93,7 +93,7 @@ struct State {
     stage_rate: Option<f64>,
     show_log: bool,
     warnings: Vec<WarningRow>,
-    unmapped_total: u64,
+
     report: Option<ReportSummary>,
     message: Option<String>,
     problem: Option<String>,
@@ -104,61 +104,14 @@ struct State {
     /// Set only by an explicit install action; startup may load but never download.
     install_requested: bool,
     digest_input: String,
-    pending: Option<Command>,
-    submit: Option<(Job<RequestId>, bool)>,
+    pending: VecDeque<Command>,
+    submit: Option<(Job<RequestId>, Command)>,
     cancel_job: Option<Job<()>>,
     request: Option<RequestId>,
     read: Option<Job<Vec<u8>>>,
+    awaiting_snapshot: bool,
     sequence: u64,
     log: VecDeque<String>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            native: Native::default(),
-            platform: None,
-            source: String::new(),
-            target: String::new(),
-            legacy_paths_cleanup_attempted: false,
-            info: None,
-            detecting: false,
-            last_probe: None,
-            detect_error: None,
-            browse: None,
-            direction: String::new(),
-            version: String::new(),
-            features: Features::default(),
-            show_advanced: false,
-            jobs: 0,
-            compression: 6,
-            running: false,
-            stage: String::new(),
-            done: 0,
-            total: 0,
-            finished_stages: Vec::new(),
-            elapsed_ms: 0,
-            eta_ms: 0,
-            stage_rate: None,
-            show_log: false,
-            warnings: Vec::new(),
-            unmapped_total: 0,
-            report: None,
-            message: None,
-            problem: None,
-            digest: None,
-            install_required: false,
-            install_requested: false,
-            digest_input: String::new(),
-            pending: None,
-            submit: None,
-            cancel_job: None,
-            request: None,
-            read: None,
-            sequence: 0,
-            log: VecDeque::new(),
-        }
-    }
 }
 
 thread_local! {
@@ -169,16 +122,14 @@ impl State {
     fn load_preferences(&mut self) {
         // Source/target and detected metadata belong to this runtime instance.
         // Only conversion preferences and native-component identity survive restart.
-        self.jobs = storage_get(STORAGE_JOBS)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        self.compression = storage_get(STORAGE_COMPRESSION)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(6);
+        let number = |key| {
+            storage_get(key)
+                .ok()
+                .flatten()
+                .and_then(|value| value.parse().ok())
+        };
+        self.jobs = number(STORAGE_JOBS).unwrap_or(0);
+        self.compression = number(STORAGE_COMPRESSION).unwrap_or(6);
         let stored = storage_get(STORAGE_DIGEST)
             .ok()
             .flatten()
@@ -234,20 +185,15 @@ impl State {
         self.note(message);
     }
 
-    /// Loads the native module when an instance is not available yet.
+    fn platform(&self) -> PluginResult<&Platform> {
+        self.platform
+            .as_ref()
+            .ok_or_else(|| plugin_error("native-platform", "宿主机平台尚未确定"))
+    }
+
     fn ensure_native(&mut self) -> PluginResult<()> {
-        match &self.native {
-            Native::Ready(_)
-            | Native::Resolving(_)
-            | Native::FetchingRegistry(_)
-            | Native::FetchingRelease(_)
-            | Native::Downloading { .. }
-            | Native::Installing { .. }
-            | Native::Loading(_)
-            | Native::Creating(..) => {
-                return Ok(());
-            }
-            Native::Missing => {}
+        if !matches!(self.native, Native::Missing) {
+            return Ok(());
         }
         if self.platform.is_none() {
             self.native = Native::Resolving(native::platform()?);
@@ -274,30 +220,30 @@ impl State {
 
     /// A matching digest proves identity, not installation or authorization.
     /// Always use the verified download/host approval route after a load failure.
-    fn begin_component_download(&mut self, component: Component) -> PluginResult<()> {
+    fn begin_component_download(&mut self, request: VerifiedDownload) -> PluginResult<()> {
         self.install_required = true;
         if let Some(expected) = self.platform.as_ref().and_then(packaged_digest)
-            && expected != component.sha256()
+            && expected != request.sha256
         {
-            return Err(plugin_error("native-digest", "原生组件与当前插件的内置 SHA-256 不一致，请更新插件后重试。"));
-        }
-        let Some(request) = component.request() else {
             return Err(plugin_error(
-                "native-asset",
-                "原生组件缺少可校验的下载信息。",
+                "native-digest",
+                "原生组件与当前插件的内置 SHA-256 不一致，请更新插件后重试。",
             ));
-        };
+        }
+
         self.announce(
             LogLevel::Info,
             "updates",
             format!(
-                "正在下载原生组件 {}（{} 个候选来源）",
-                component.version,
+                "正在下载原生组件 {VERSION}（{} 个候选来源）",
                 request.urls.len()
             ),
         );
-        let job = download_verified(request)?;
-        self.native = Native::Downloading { component, job };
+        let job = download_verified(&request)?;
+        self.native = Native::Downloading {
+            digest: request.sha256,
+            job,
+        };
         Ok(())
     }
 
@@ -306,37 +252,81 @@ impl State {
         self.running = false;
         self.detecting = false;
         self.stage.clear();
-        self.pending = None;
+        self.pending.clear();
+        self.browse = None;
+        self.awaiting_snapshot = false;
         self.install_requested = false;
         self.problem = Some(message);
     }
 
     fn dispatch(&mut self, command: Command) -> PluginResult<()> {
-        if let Native::Ready(_) = self.native {
-            self.submit_command(command)
-        } else {
+        if !self.native_ready() {
             self.ensure_native()?;
-            self.pending = Some(command);
-            Ok(())
+        }
+        // Do not overwrite an accepted action when recovery needs a snapshot.
+        // Repeated clicks while a job is pending need only one queued action.
+        if self
+            .pending
+            .iter()
+            .all(|other| std::mem::discriminant(other) != std::mem::discriminant(&command))
+        {
+            self.pending.push_back(command);
+        }
+        self.submit_next()
+    }
+
+    fn submit_next(&mut self) -> PluginResult<()> {
+        let Native::Ready(instance) = self.native else {
+            return Ok(());
+        };
+        if self.submit.is_none()
+            && let Some(command) = self.pending.pop_front()
+        {
+            let bytes = encode_command(&command)
+                .map_err(|error| plugin_error("encode-command", error.to_string()))?;
+            let job = native::submit_command(instance, &bytes)
+                .inspect_err(|_| self.rejected(&command))?;
+            self.submit = Some((job, command));
+        }
+        Ok(())
+    }
+
+    fn rejected(&mut self, command: &Command) {
+        match command {
+            Command::Detect { .. } => {
+                self.detecting = false;
+                self.detect_error = Some("未能读取存档。".into());
+            }
+            Command::BrowseSource | Command::BrowseTarget | Command::BrowseArchive { .. } => {
+                self.browse = None
+            }
+            Command::Snapshot => self.awaiting_snapshot = false,
+            Command::Start { .. } => {
+                self.running = false;
+                self.message = None;
+                self.stage.clear();
+            }
+            _ => {}
         }
     }
 
-    fn submit_command(&mut self, command: Command) -> PluginResult<()> {
-        let Native::Ready(instance) = self.native else {
-            self.pending = Some(command);
-            return Ok(());
-        };
-        if self.submit.is_some() {
-            self.pending = Some(command);
-            return Ok(());
+    fn java_target(&self) -> bool {
+        match self.direction.as_str() {
+            "bedrock" => false,
+            "java" => true,
+            _ => self
+                .info
+                .as_ref()
+                .is_none_or(|info| info.edition == "bedrock"),
         }
-        let bytes = encode_command(&command)
-            .map_err(|error| plugin_error("encode-command", error.to_string()))?;
-        self.submit = Some((
-            native::submit_command(instance, &bytes)?,
-            matches!(command, Command::Start { .. }),
-        ));
-        Ok(())
+    }
+
+    fn can_start(&self) -> bool {
+        !self.running
+            && self.info.is_some()
+            && !self.detecting
+            && self.browse.is_none()
+            && !unquote_path(&self.target).is_empty()
     }
 
     fn set_source(&mut self, value: String) {
@@ -344,7 +334,7 @@ impl State {
             return;
         }
         if let Some(info) = &self.info
-            && self.target == suggest_target(&source_directory(&self.source), info)
+            && self.target == suggest_target(source_directory(&self.source), info)
         {
             self.target.clear();
         }
@@ -360,18 +350,24 @@ impl State {
     // One detection in flight. Rapid edits collapse into the latest path;
     // detection itself reads only metadata, never scans the world database.
     fn try_detect(&mut self) -> PluginResult<bool> {
-        if !self.native_ready() || self.running || self.detecting
-            || self.browse.is_some() || self.submit.is_some() || self.pending.is_some()
+        if !self.native_ready()
+            || self.running
+            || self.detecting
+            || self.browse.is_some()
+            || self.submit.is_some()
+            || !self.pending.is_empty()
         {
             return Ok(false);
         }
         let path = source_directory(&self.source);
-        if path.is_empty() || self.last_probe.as_deref() == Some(path.as_str()) {
+        if path.is_empty() || self.last_probe.as_deref() == Some(path) {
             return Ok(false);
         }
-        self.last_probe = Some(path.clone());
+        self.last_probe = Some(path.to_owned());
         self.detect_error = None;
-        self.dispatch(Command::Detect { path })?;
+        self.dispatch(Command::Detect {
+            path: path.to_owned(),
+        })?;
         self.detecting = true;
         Ok(true)
     }
@@ -382,20 +378,27 @@ impl State {
         }
         let source = source_directory(&self.source);
         let target = unquote_path(&self.target);
-        if self.info.is_none() || self.detecting || source.is_empty() || target.is_empty() {
-            return Err(plugin_error("missing-path", "请先选择有效的源世界和输出路径。"));
+        if !self.can_start() || source.is_empty() {
+            return Err(plugin_error(
+                "missing-path",
+                "请先选择有效的源世界和输出路径。",
+            ));
         }
-        if target.rsplit(['\\', '/']).next().is_some_and(|name| name.to_ascii_lowercase().ends_with(".mcworld"))
-            && self.direction != "bedrock"
-            && (self.direction == "java" || self.info.as_ref().is_some_and(|info| info.edition == "bedrock"))
+        if self.java_target()
+            && target
+                .get(target.len().saturating_sub(8)..)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(".mcworld"))
         {
-            return Err(plugin_error("invalid-output", "MCWORLD 地图包仅支持基岩版目标。"));
+            return Err(plugin_error(
+                "invalid-output",
+                "MCWORLD 地图包仅支持基岩版目标。",
+            ));
         }
         if source == target {
             return Err(plugin_error("same-path", "源存档与输出目录不能相同。"));
         }
         let request = ConversionRequest {
-            source,
+            source: source.to_owned(),
             target: target.to_string(),
             target_edition: match self.direction.as_str() {
                 "bedrock" => Some(Edition::Bedrock),
@@ -412,12 +415,12 @@ impl State {
         self.problem = None;
         self.message = Some("正在启动转换…".to_string());
         self.warnings.clear();
-        self.finished_stages.clear();
+
         self.elapsed_ms = 0;
         self.eta_ms = 0;
         self.stage_rate = None;
         self.show_log = false;
-        self.unmapped_total = 0;
+
         self.report = None;
         self.persist_preferences();
         emit_host_log(
@@ -438,9 +441,16 @@ impl State {
     }
 
     fn cancel(&mut self) -> PluginResult<()> {
+        if !self.running || self.cancel_job.is_some() {
+            return Ok(());
+        }
         emit_host_log(LogLevel::Info, "convert", "请求取消转换");
-        if matches!(self.pending, Some(Command::Start { .. })) {
-            self.pending = None;
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|c| matches!(c, Command::Start { .. }))
+        {
+            self.pending.remove(index);
             self.apply_event(Event::Cancelled);
             return Ok(());
         }
@@ -457,7 +467,7 @@ impl State {
             .map_err(|error| plugin_error("native-events", error.to_string()))?;
         let mut gap = batch.gap;
         for item in batch.events {
-            gap |= self.sequence != 0 && item.sequence != self.sequence + 1;
+            gap |= self.sequence != 0 && item.sequence != self.sequence.wrapping_add(1);
             self.sequence = item.sequence;
             self.apply_event(item.event);
         }
@@ -467,7 +477,8 @@ impl State {
                 "native",
                 "原生事件存在缺口，正在请求完整状态",
             );
-            self.pending = Some(Command::Snapshot);
+            self.awaiting_snapshot = true;
+            self.dispatch(Command::Snapshot)?;
         }
         Ok(())
     }
@@ -495,7 +506,11 @@ impl State {
                 }
                 let message = format!(
                     "已识别 {} 世界「{}」（{}）",
-                    if info.edition == "java" { "Java" } else { "基岩" },
+                    if info.edition == "java" {
+                        "Java"
+                    } else {
+                        "基岩"
+                    },
                     info.level_name,
                     info.version
                 );
@@ -527,17 +542,14 @@ impl State {
                     let count = done.saturating_sub(self.done);
                     if dt >= 100 && count > 0 {
                         let sample = count as f64 * 1000.0 / dt as f64;
-                        self.stage_rate = Some(self.stage_rate.map_or(sample, |old| old * 0.7 + sample * 0.3));
+                        self.stage_rate = Some(
+                            self.stage_rate
+                                .map_or(sample, |old| old * 0.7 + sample * 0.3),
+                        );
                     }
                 } else {
                     self.stage_rate = None;
-                }
-                if self.stage != stage {
-                    // Keep the finished stages so the panel can show what has
-                    // already been done instead of only the current step.
-                    if !self.stage.is_empty() && !self.finished_stages.contains(&self.stage) {
-                        self.finished_stages.push(self.stage.clone());
-                    }
+
                     emit_host_log(LogLevel::Info, "convert", &format!("转换阶段：{stage}"));
                     self.stage = stage;
                 }
@@ -549,23 +561,19 @@ impl State {
                     self.announce(LogLevel::Info, "convert", message);
                 }
             }
-            Event::Warnings { rows, unmapped_total } => {
-                self.unmapped_total = unmapped_total;
-                self.warnings = rows;
-            }
-            Event::Finished { report } => {
+            Event::Warnings { rows, .. } => self.warnings = rows,
+            Event::Finished { mut report } => {
                 self.running = false;
                 self.stage.clear();
-                self.unmapped_total = report.unmapped_total;
-                self.warnings = report.warnings.clone();
+                self.warnings = std::mem::take(&mut report.warnings);
                 let message = format!(
                     "转换完成：{} 个区块 / {} 个方块，用时 {:.1} 秒",
                     report.chunks,
                     report.blocks,
                     report.elapsed_ms as f64 / 1000.0
                 );
-                self.announce(LogLevel::Info, "convert", message.clone());
-                self.message = Some(message);
+                self.announce(LogLevel::Info, "convert", message);
+                self.message = None;
                 let _ = show_toast(ToastKind::Success, "世界转换完成");
                 self.report = Some(report);
             }
@@ -593,15 +601,13 @@ impl State {
                 warnings,
                 last_report,
             } => {
+                self.awaiting_snapshot = false;
                 self.running = running;
                 self.stage = stage;
                 self.done = done;
                 self.total = total;
-                self.unmapped_total = warnings.iter().map(|row| row.count).sum();
                 self.warnings = warnings;
-                if let Some(report) = last_report {
-                    self.report = Some(report);
-                }
+                self.report = last_report.filter(|_| !running);
             }
         }
     }
@@ -641,10 +647,16 @@ impl Plugin for WorldPort {
             }
             changed |= advance_jobs(state, &event)?;
             changed |= state.try_detect()?;
-            if state.native_ready() && state.read.is_none() {
-                if let Native::Ready(instance) = state.native {
-                    state.read = Some(native::read_events(instance, EVENT_WAIT_MS)?);
-                }
+            // Only the worker commands below can emit replies. Do not keep a
+            // 10-second read outstanding while the converter is idle.
+            if let Native::Ready(instance) = state.native
+                && state.read.is_none()
+                && (state.running
+                    || state.browse.is_some()
+                    || state.detecting
+                    || state.awaiting_snapshot)
+            {
+                state.read = Some(native::read_events(instance, EVENT_WAIT_MS)?);
             }
             Ok(changed)
         })?;
@@ -659,35 +671,49 @@ impl Plugin for WorldPort {
     }
 }
 
-fn handle_action(
-    state: &mut State,
-    action: &bmcbl_plugin_api::ActionEvent,
-) -> PluginResult<bool> {
-    let value = action.value.clone().unwrap_or_default();
+fn handle_action(state: &mut State, action: &bmcbl_plugin_api::ActionEvent) -> PluginResult<bool> {
+    let value = action.value.as_deref().unwrap_or_default();
     if state.running && !matches!(action.action_id.as_str(), "cancel" | "show-log") {
         return Ok(false);
     }
     match action.action_id.as_str() {
-        "source-input" => state.set_source(value),
-        "source-input-submit" => {
-            state.set_source(value);
+        "source-input" | "source-input-submit" => {
+            let submit = action.action_id == "source-input-submit";
+            if state.source == value && !submit {
+                return Ok(false);
+            }
+            state.set_source(value.to_owned());
+            if !submit {
+                return Ok(true);
+            }
             if !state.detecting {
                 state.last_probe = None;
             }
         }
-        "target-input" | "target-input-submit" => state.target = value,
+        "target-input" | "target-input-submit" => {
+            // GPUI owns the live input and caret. Only the Start affordance
+            // depends on this value; browsing still sends a fresh field seed.
+            let enabled = state.can_start();
+            value.clone_into(&mut state.target);
+            return Ok(enabled != state.can_start());
+        }
         "show-log" => state.show_log = !state.show_log,
-        "browse-source" => {
-            state.browse = Some(Browse::Source);
-            state.dispatch(Command::BrowseSource)?;
-        }
-        "browse-target" => {
-            state.browse = Some(Browse::Target);
-            state.dispatch(Command::BrowseTarget)?;
-        }
-        "browse-zip" | "browse-mcworld" => {
-            state.browse = Some(Browse::Target);
-            state.dispatch(Command::BrowseArchive { mcworld: action.action_id == "browse-mcworld" })?;
+        "browse-source" | "browse-target" | "browse-zip" | "browse-mcworld" => {
+            if state.browse.is_some() {
+                return Ok(false);
+            }
+            let (kind, command) = match action.action_id.as_str() {
+                "browse-source" => (Browse::Source, Command::BrowseSource),
+                "browse-target" => (Browse::Target, Command::BrowseTarget),
+                id => (
+                    Browse::Target,
+                    Command::BrowseArchive {
+                        mcworld: id == "browse-mcworld",
+                    },
+                ),
+            };
+            state.dispatch(command)?;
+            state.browse = Some(kind);
         }
         "detect" => {
             if state.source.trim().is_empty() {
@@ -698,19 +724,10 @@ fn handle_action(
             }
         }
         "direction" => {
-            state.direction = value;
+            value.clone_into(&mut state.direction);
             state.version.clear();
         }
-        "version" => state.version = value,
-        "feature-blocks" => state.features.blocks = value == "true",
-        "feature-block-entities" => state.features.block_entities = value == "true",
-        "feature-entities" => state.features.entities = value == "true",
-        "feature-biomes" => state.features.biomes = value == "true",
-        "feature-players" => state.features.players = value == "true",
-        "feature-maps" => state.features.maps = value == "true",
-        "feature-level-dat" => state.features.level_dat = value == "true",
-        "feature-ticks" => state.features.ticks = value == "true",
-        "feature-village-interests" => state.features.village_interests = value == "true",
+        "version" => value.clone_into(&mut state.version),
         "advanced" => state.show_advanced = !state.show_advanced,
         "jobs" => state.jobs = value.parse().unwrap_or(0),
         "compression" => state.compression = value.parse().unwrap_or(6),
@@ -735,71 +752,205 @@ fn handle_action(
                 }
             }
         }
-        "digest-input" => state.digest_input = value,
-        "save-digest" => {
+        "digest-input" => {
+            value.clone_into(&mut state.digest_input);
+            return Ok(false);
+        }
+        "save-digest" | "digest-input-submit" => {
             if !matches!(state.native, Native::Missing) {
                 return Ok(false);
             }
-            let digest = state.digest_input.trim().to_string();
+            if action.action_id == "digest-input-submit" {
+                value.clone_into(&mut state.digest_input);
+            }
+            let digest = state.digest_input.trim().to_ascii_lowercase();
             if digest.is_empty() {
-                let _ = storage_delete(STORAGE_DIGEST);
+                storage_delete(STORAGE_DIGEST)?;
                 state.digest = state.platform.as_ref().and_then(packaged_digest);
             } else {
                 if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return Err(plugin_error("invalid-digest", "SHA-256 必须包含 64 个十六进制字符。"));
+                    return Err(plugin_error(
+                        "invalid-digest",
+                        "SHA-256 必须包含 64 个十六进制字符。",
+                    ));
                 }
-                let digest = digest.to_ascii_lowercase();
+                if state
+                    .platform
+                    .as_ref()
+                    .and_then(packaged_digest)
+                    .is_some_and(|expected| expected != digest)
+                {
+                    return Err(plugin_error(
+                        "native-digest",
+                        "摘要与插件内置的组件不一致。",
+                    ));
+                }
                 storage_set(STORAGE_DIGEST, &digest)?;
                 state.digest = Some(digest);
             }
-            state.message = Some("已保存原生组件摘要".to_string());
+            state.digest_input = state.digest.clone().unwrap_or_default();
+            state.problem = None;
+            state.install_required = false;
+            state.install_requested = false;
+            state.ensure_native()?;
         }
         other => {
-            if other.starts_with("toggle-") {
-                // Checkbox actions carry the *next* value in action_value.
-                let feature = &other["toggle-".len()..];
-                let target = value == "true";
-                match feature {
-                    "blocks" => state.features.blocks = target,
-                    "block-entities" => state.features.block_entities = target,
-                    "entities" => state.features.entities = target,
-                    "biomes" => state.features.biomes = target,
-                    "players" => state.features.players = target,
-                    "maps" => state.features.maps = target,
-                    "level-dat" => state.features.level_dat = target,
-                    "ticks" => state.features.ticks = target,
-                    "village-interests" => state.features.village_interests = target,
-                    _ => return Ok(false),
-                }
-            }
+            let Some(id) = other
+                .strip_prefix("feature-")
+                .or_else(|| other.strip_prefix("toggle-"))
+            else {
+                return Ok(false);
+            };
+            let Some((_, _, field)) = CONTENT
+                .iter()
+                .find(|(key, _, _)| key.strip_prefix("feature-") == Some(id))
+            else {
+                return Ok(false);
+            };
+            let flag = field(&mut state.features);
+            return Ok(std::mem::replace(flag, value == "true") != *flag);
         }
     }
     Ok(true)
 }
+
+// One contract for the visible checkboxes and both legacy action spellings.
+type Feature = (&'static str, &'static str, fn(&mut Features) -> &mut bool);
+const CONTENT: &[Feature] = &[
+    ("feature-blocks", "方块", |f| &mut f.blocks),
+    ("feature-block-entities", "方块实体", |f| {
+        &mut f.block_entities
+    }),
+    ("feature-entities", "实体与 NBT", |f| &mut f.entities),
+    ("feature-biomes", "生物群系", |f| &mut f.biomes),
+    ("feature-players", "玩家", |f| &mut f.players),
+    ("feature-maps", "地图", |f| &mut f.maps),
+    ("feature-level-dat", "种子与规则", |f| &mut f.level_dat),
+    ("feature-ticks", "计划刻", |f| &mut f.ticks),
+    ("feature-village-interests", "村庄兴趣点", |f| {
+        &mut f.village_interests
+    }),
+];
 
 fn platform_key(platform: &Platform) -> String {
     format!("{}-{}-{}", platform.os, platform.arch, platform.environment)
 }
 
 fn packaged_digest(platform: &Platform) -> Option<String> {
-    digest_for_platform(option_env!("WORLDPORT_NATIVE_COMPONENTS")?, &platform_key(platform))
-        .map(str::to_owned)
+    digest_for_platform(
+        option_env!("WORLDPORT_NATIVE_COMPONENTS")?,
+        &platform_key(platform),
+    )
+    .map(str::to_owned)
 }
 
 fn digest_for_platform<'a>(components: &'a str, key: &str) -> Option<&'a str> {
-    components.lines()
+    components
+        .lines()
         .filter_map(|line| line.split_once('='))
         .find_map(|(platform, digest)| (platform == key).then_some(digest))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, PAGE_ID, ReportSummary, State, ViewNode, WorldInfo, digest_for_platform, page, source_directory};
+    use super::{
+        Event, PAGE_ID, ReportSummary, State, ViewNode, WorldInfo, digest_for_platform, page,
+        source_directory,
+    };
+
+    fn edit(state: &mut State, id: &str, value: &str) -> super::PluginResult<bool> {
+        super::handle_action(
+            state,
+            &bmcbl_plugin_api::ActionEvent {
+                action_id: id.into(),
+                value: Some(value.into()),
+            },
+        )
+    }
+
+    #[test]
+    fn every_visible_feature_and_legacy_action_changes_just_one_flag() {
+        let mut state = State::default();
+        assert_eq!(super::CONTENT.len(), 9);
+        let flags = |f: &super::Features| {
+            [
+                f.blocks,
+                f.block_entities,
+                f.entities,
+                f.biomes,
+                f.players,
+                f.maps,
+                f.level_dat,
+                f.ticks,
+                f.village_interests,
+            ]
+        };
+        for (i, (id, _, _)) in super::CONTENT.iter().enumerate() {
+            let id = id.strip_prefix("feature-").unwrap();
+            let before = flags(&state.features);
+            assert!(edit(&mut state, &format!("feature-{id}"), "false").unwrap());
+            let mut expected = before;
+            expected[i] = false;
+            assert_eq!(flags(&state.features), expected, "{id}");
+            assert!(!edit(&mut state, &format!("feature-{id}"), "false").unwrap());
+            assert!(edit(&mut state, &format!("toggle-{id}"), "true").unwrap());
+            assert_eq!(flags(&state.features), before);
+        }
+    }
+
+    #[test]
+    fn target_affordance_tracks_empty_paths_and_freezes_while_running() {
+        let mut state = State {
+            source: "/a".into(),
+            info: Some(WorldInfo::default()),
+            ..State::default()
+        };
+        assert!(edit(&mut state, "target-input", "/b").unwrap());
+        assert!(!edit(&mut state, "target-input", "/b2").unwrap());
+        assert_eq!(state.target, "/b2");
+        assert!(edit(&mut state, "target-input", " \"\" ").unwrap());
+        assert!(!state.can_start());
+        edit(&mut state, "direction", "java").unwrap();
+        edit(&mut state, "target-input", "/B.MCWORLD").unwrap();
+        assert_eq!(state.start().unwrap_err().code, "invalid-output");
+        state.running = true;
+        assert!(!edit(&mut state, "target-input", "/other").unwrap());
+        assert_eq!(state.target, "/B.MCWORLD");
+    }
+
+    #[test]
+    fn failed_native_submissions_release_only_their_own_ui_state() {
+        use super::{Browse, Command};
+        let mut state = State {
+            detecting: true,
+            browse: Some(Browse::Target),
+            awaiting_snapshot: true,
+            ..State::default()
+        };
+        state.rejected(&Command::BrowseTarget);
+        assert!(state.browse.is_none() && state.detecting && state.awaiting_snapshot);
+        state.rejected(&Command::Detect { path: "/a".into() });
+        assert!(!state.detecting && state.detect_error.is_some());
+        state.rejected(&Command::Snapshot);
+        assert!(!state.awaiting_snapshot);
+        assert_eq!(
+            edit(&mut state, "digest-input-submit", "not-a-digest")
+                .unwrap_err()
+                .code,
+            "invalid-digest"
+        );
+    }
 
     #[test]
     fn source_paths_accept_quotes_and_level_dat() {
-        assert_eq!(source_directory(r#""C:\Saves\World\level.dat""#), r"C:\Saves\World\");
-        assert_eq!(source_directory("/home/test/world/level.dat"), "/home/test/world/");
+        assert_eq!(
+            source_directory(r#""C:\Saves\World\level.dat""#),
+            r"C:\Saves\World\"
+        );
+        assert_eq!(
+            source_directory("/home/test/world/level.dat"),
+            "/home/test/world/"
+        );
         assert_eq!(source_directory(r"C:\Saves\World"), r"C:\Saves\World");
         assert_eq!(source_directory("/home/test/world"), "/home/test/world");
     }
@@ -810,7 +961,8 @@ mod tests {
         state.set_source("/world/current".into());
         state.target = "/world/output".into();
         state.info = Some(WorldInfo {
-            level_name: "current".into(), ..WorldInfo::default()
+            level_name: "current".into(),
+            ..WorldInfo::default()
         });
 
         // Rendering and navigating to another page do not reset in-flight
@@ -837,21 +989,34 @@ mod tests {
         state.detecting = true;
         state.set_source("/world/new".into());
         state.apply_event(Event::Detected {
-            info: WorldInfo { level_name: "old".into(), ..WorldInfo::default() },
+            info: WorldInfo {
+                level_name: "old".into(),
+                ..WorldInfo::default()
+            },
             path: "/world/old".into(),
         });
         assert!(state.info.is_none());
         assert!(!state.detecting);
         assert!(state.target.is_empty());
-        state.apply_event(Event::DetectFailed { path: "/world/old".into(), message: "old error".into() });
+        state.apply_event(Event::DetectFailed {
+            path: "/world/old".into(),
+            message: "old error".into(),
+        });
         assert!(state.detect_error.is_none());
     }
 
     #[test]
     fn selects_by_os_architecture_and_abi() {
-        let components = "linux-x86_64-gnu=linux\nwindows-x86_64-msvc=windows\nwindows-aarch64-msvc=arm";
-        assert_eq!(digest_for_platform(components, "windows-x86_64-msvc"), Some("windows"));
-        assert_eq!(digest_for_platform(components, "windows-aarch64-msvc"), Some("arm"));
+        let components =
+            "linux-x86_64-gnu=linux\nwindows-x86_64-msvc=windows\nwindows-aarch64-msvc=arm";
+        assert_eq!(
+            digest_for_platform(components, "windows-x86_64-msvc"),
+            Some("windows")
+        );
+        assert_eq!(
+            digest_for_platform(components, "windows-aarch64-msvc"),
+            Some("arm")
+        );
         assert_eq!(digest_for_platform(components, "linux-x86_64-musl"), None);
     }
 
@@ -866,15 +1031,19 @@ mod tests {
             elapsed_ms: 1_500,
             eta_ms: 3_000,
         });
-        assert!(!page::render(&state, "another-page")
-            .nodes
-            .iter()
-            .any(|node| matches!(node, ViewNode::Progress(_))));
+        assert!(
+            !page::render(&state, "another-page")
+                .nodes
+                .iter()
+                .any(|node| matches!(node, ViewNode::Progress(_)))
+        );
         // Progress only means something once the conversion can run: without the
         // native component the page shows the install action and nothing else.
         let nodes = page::render(&state, PAGE_ID).nodes;
         assert!(
-            !nodes.iter().any(|node| matches!(node, ViewNode::Progress(_))),
+            !nodes
+                .iter()
+                .any(|node| matches!(node, ViewNode::Progress(_))),
             "the page must not show progress while no component is installed"
         );
         assert!(
@@ -883,10 +1052,12 @@ mod tests {
         );
 
         state.apply_event(Event::Cancelled);
-        assert!(!page::render(&state, PAGE_ID)
-            .nodes
-            .iter()
-            .any(|node| matches!(node, ViewNode::Progress(_))));
+        assert!(
+            !page::render(&state, PAGE_ID)
+                .nodes
+                .iter()
+                .any(|node| matches!(node, ViewNode::Progress(_)))
+        );
 
         state.apply_event(Event::State {
             running: false,
@@ -907,63 +1078,55 @@ mod tests {
 }
 
 fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
-    let mut changed = false;
-    // Native lifecycle.
-    changed |= advance_lifecycle(state, event)?;
-    if state.submit.as_ref().is_some_and(|(job, _)| job.is_ready(event)) {
-        let (job, start) = state.submit.take().expect("matched submit job");
+    let mut changed = advance_lifecycle(state, event).unwrap_or_else(|error| {
+        state.native_error(error.message);
+        true
+    });
+    if let Some((job, command)) = state.submit.take_if(|(job, _)| job.is_ready(event)) {
         match job.try_take() {
-            Ok(Some(request)) if start => state.request = Some(request),
-            Ok(_) => {}
+            Ok(Some(request)) if matches!(command, Command::Start { .. }) && state.running => {
+                state.request = Some(request)
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => state.submit = Some((job, command)),
             Err(error) => {
-                if start {
-                    state.running = false;
-                    state.stage.clear();
-                }
-                state.detecting = false;
-                state.browse = None;
-                emit_host_log(
-                    LogLevel::Warn,
-                    "native",
-                    &format!("提交原生命令失败：{}", error.message),
-                );
+                state.rejected(&command);
                 state.problem = Some(format!("提交原生命令失败：{}", error.message));
+                emit_host_log(LogLevel::Warn, "native", &error.message);
             }
         }
         changed = true;
     }
-    if state
-        .cancel_job
-        .as_ref()
-        .is_some_and(|job| job.is_ready(event))
-    {
-        let job = state.cancel_job.take().expect("matched cancel job");
-        if let Err(error) = job.try_take() {
-            emit_host_log(LogLevel::Warn, "convert", &format!("取消失败：{}", error.message));
-            state.problem = Some(format!("取消失败：{}", error.message));
+    if let Some(job) = state.cancel_job.take_if(|job| job.is_ready(event)) {
+        match job.try_take() {
+            Ok(None) => state.cancel_job = Some(job),
+            Err(error) => {
+                state.message = None;
+                emit_host_log(LogLevel::Warn, "convert", &error.message);
+                state.problem = Some(format!("取消失败：{}", error.message));
+            }
+            _ => {}
         }
         changed = true;
     }
-    if state.read.as_ref().is_some_and(|job| job.is_ready(event)) {
-        let job = state.read.take().expect("matched read job");
+    if let Some(job) = state.read.take_if(|job| job.is_ready(event)) {
         match job.try_take() {
             Ok(Some(bytes)) if !bytes.is_empty() => {
                 state.apply_batch(&bytes)?;
                 changed = true;
             }
-            Ok(_) => {}
+            Ok(Some(_)) => {}
+            Ok(None) => state.read = Some(job),
             Err(error) => {
-                emit_host_log(
-                    LogLevel::Warn,
-                    "native",
-                    &format!("读取原生事件失败：{}", error.message),
-                );
-                state.problem = Some(format!("读取原生事件失败：{}", error.message));
+                let message = format!("读取原生事件失败：{}", error.message);
+                emit_host_log(LogLevel::Warn, "native", &message);
+                state.problem = Some(message);
+                changed = true;
             }
         }
     }
-    if state.submit.is_none() && let Some(command) = state.pending.take() {
-        state.submit_command(command)?;
+    if let Err(error) = state.submit_next() {
+        state.problem = Some(error.message);
         changed = true;
     }
     Ok(changed)
@@ -987,206 +1150,134 @@ fn emit_host_log(level: LogLevel, module: &str, message: &str) {
     let _ = (level, module, message);
 }
 
+// Consume a job only when the corresponding host completion arrives. A
+// spurious ready signal must not drop the in-flight operation or its payload.
 fn advance_lifecycle(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
-    let native = std::mem::replace(&mut state.native, Native::Missing);
-    match native {
-        Native::Resolving(job) if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(platform)) => {
-                    state.digest = packaged_digest(&platform).or(state.digest.take());
-                    state.digest_input = state.digest.clone().unwrap_or_default();
-                    state.platform = Some(platform);
-                    if let Err(error) = state.ensure_native() {
-                        state.native_error(error.message);
-                    }
+    use Native::*;
+    let step = std::mem::take(&mut state.native);
+    macro_rules! result {
+        ($job:ident, $restore:expr) => {
+            match $job.try_take() {
+                Ok(None) => {
+                    state.native = $restore;
+                    return Ok(false);
                 }
-                Ok(None) => state.native = Native::Resolving(job),
-                Err(error) => state.native_error(format!("检测宿主平台失败：{}", error.message)),
+                other => other.map(|value| value.expect("checked for pending")),
             }
-            Ok(true)
+        };
+    }
+    match step {
+        Resolving(job) if job.is_ready(event) => {
+            let platform = result!(job, Resolving(job))?;
+            state.digest = packaged_digest(&platform).or(state.digest.take());
+            state.digest_input = state.digest.clone().unwrap_or_default();
+            state.platform = Some(platform);
+            state.ensure_native()?;
         }
-        Native::FetchingRegistry(job) if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(text)) => {
-                    let platform = state.platform.clone().ok_or_else(|| {
-                        plugin_error("native-platform", "宿主机平台尚未确定")
-                    })?;
-                    match updates::registry_component(&text, &platform) {
-                        Ok(component) => {
-                            if let Err(error) = state.begin_component_download(component) {
-                                state.announce(LogLevel::Warn, "updates", error.message);
-                                state.native = Native::FetchingRelease(updates::fetch_release_index()?);
-                            }
-                        }
-                        Err(error) => {
-                            // The registry is a preferred mirror, not a
-                            // requirement; a GitHub release works too.
-                            state.announce(
-                                LogLevel::Warn,
-                                "updates",
-                                format!("插件目录不可用：{}", error.message),
-                            );
-                            state.native =
-                                Native::FetchingRelease(updates::fetch_release_index()?);
-                        }
-                    }
-                }
-                Ok(None) => state.native = Native::FetchingRegistry(job),
-                Err(error) => {
-                    state.announce(
-                        LogLevel::Warn,
-                        "updates",
-                        format!("读取插件目录失败：{}", error.message),
-                    );
-                    state.native = Native::FetchingRelease(updates::fetch_release_index()?);
-                }
+        FetchingRegistry(job) if job.is_ready(event) => {
+            let result = result!(job, FetchingRegistry(job))
+                .and_then(|text| updates::registry_component(&text, state.platform()?))
+                .and_then(|component| state.begin_component_download(component));
+            if let Err(error) = result {
+                state.announce(
+                    LogLevel::Warn,
+                    "updates",
+                    format!("插件目录不可用：{}", error.message),
+                );
+                state.native = FetchingRelease(updates::fetch_release_index()?);
             }
-            Ok(true)
         }
-        Native::FetchingRelease(job) if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(text)) => {
-                    let platform = state.platform.clone().ok_or_else(|| {
-                        plugin_error("native-platform", "宿主机平台尚未确定")
-                    })?;
-                    match updates::release_component(&text, &platform) {
-                        Ok(component) => {
-                            if let Err(error) = state.begin_component_download(component) {
-                                state.native_error(error.message);
-                            }
-                        }
-                        Err(error) => {
-                            state.native_error(format!(
-                                "没有找到当前平台的原生转换组件：{}",
-                                error.message
-                            ));
-                        }
-                    }
-                }
-                Ok(None) => state.native = Native::FetchingRelease(job),
-                Err(error) => {
-                    state.native_error(format!(
-                        "无法获取原生转换组件：{}",
-                        error.message
-                    ));
-                }
-            }
-            Ok(true)
+        FetchingRelease(job) if job.is_ready(event) => {
+            let text = result!(job, FetchingRelease(job))?;
+            let component = updates::release_component(&text, state.platform()?)?;
+            state.begin_component_download(component)?;
         }
-        Native::Downloading { component, job } if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(task)) => {
-                    state.announce(
-                        LogLevel::Info,
-                        "updates",
-                        format!(
-                            "正在校验原生组件 {}，请在 BMCBL 授权窗口确认安装",
-                            component.version
-                        ),
-                    );
-                    let job = native::download(&task, component.sha256())?;
-                    state.native = Native::Installing { component, job };
-                }
-                Ok(None) => state.native = Native::Downloading { component, job },
-                Err(error) => {
-                    state.native_error(format!("下载原生组件失败：{}", error.message));
-                }
-            }
-            Ok(true)
+        Downloading { digest, job } if job.is_ready(event) => {
+            let task = result!(job, Downloading { digest, job })?;
+            state.announce(
+                LogLevel::Info,
+                "updates",
+                format!("正在校验原生组件 {VERSION}，请在 BMCBL 授权窗口确认安装"),
+            );
+            let job = native::download(&task, &digest)?;
+            state.native = Installing { digest, job };
         }
-        Native::Installing { component, job } if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(())) => {
-                    let digest = component.sha256().to_owned();
-                    state.digest = Some(digest.clone());
-                    state.digest_input = digest.clone();
-                    let _ = storage_set(STORAGE_DIGEST, &digest);
-                    state.announce(
-                        LogLevel::Info,
-                        "updates",
-                        format!("原生组件 {} 已安装", component.version),
-                    );
-                    // install-download has already requested explicit host approval.
-                    // Do not retry installation automatically if this load fails.
-                    state.native = Native::Loading(native::load(&digest)?);
-                }
-                Ok(None) => state.native = Native::Installing { component, job },
-                Err(error) => {
-                    state.native_error(format!("安装原生组件失败：{}", error.message));
-                }
-            }
-            Ok(true)
+        Installing { digest, job } if job.is_ready(event) => {
+            result!(job, Installing { digest, job })?;
+            state.install_requested = false;
+            state.digest_input.clone_from(&digest);
+            let _ = storage_set(STORAGE_DIGEST, &digest);
+            state.digest = Some(digest);
+            state.announce(
+                LogLevel::Info,
+                "updates",
+                format!("原生组件 {VERSION} 已安装"),
+            );
+            state.native = Loading(native::load(&state.digest_input)?);
         }
-        Native::Loading(job) if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(module)) => {
-                    let job = native::create_instance(module, &[])?;
-                    state.native = Native::Creating(module, job);
-                }
-                Ok(None) => state.native = Native::Loading(job),
-                Err(error) => {
-                    let needs_approval = error.message.contains("native component must be approved by the user");
-                    // At startup a missing approval is a normal first-install
-                    // state. Never start a download or prompt without a click.
-                    if !state.install_required && needs_approval && state.install_requested {
-                        state.announce(LogLevel::Info, "native", "原生组件尚未授权，开始校验安装");
-                        if let Err(error) = state.fetch_component() {
-                            state.native_error(error.message);
-                        }
-                    } else {
-                        state.install_required = true;
-                        state.install_requested = false;
-                        if needs_approval {
-                            state.announce(LogLevel::Info, "native", "当前组件尚未获得授权");
-                            state.problem = None;
-                        } else {
-                            state.native_error(format!("加载原生组件失败：{}。请重试校验安装。", error.message));
-                        }
-                    }
-                }
-            }
-            Ok(true)
-        }
-        Native::Creating(module, job) if job.is_ready(event) => {
-            match job.try_take() {
-                Ok(Some(instance)) => {
-                    state.announce(LogLevel::Info, "native", "原生转换组件已就绪");
-                    state.install_required = false;
-                    state.install_requested = false;
-                    if let Some(digest) = &state.digest {
-                        let _ = storage_set(STORAGE_DIGEST, digest);
-                    }
-                    state.problem = None;
-                    state.native = Native::Ready(instance);
-                }
-                Ok(None) => state.native = Native::Creating(module, job),
+        Loading(job) if job.is_ready(event) => match result!(job, Loading(job)) {
+            Ok(module) => match native::create_instance(module, &[]) {
+                Ok(job) => state.native = Creating(module, job),
                 Err(error) => {
                     let _ = native::unload(module);
-                    state.native_error(format!("创建原生会话失败：{}", error.message));
+                    return Err(error);
+                }
+            },
+            Err(error)
+                if error
+                    .message
+                    .contains("native component must be approved by the user") =>
+            {
+                if state.install_requested && !state.install_required {
+                    state.fetch_component()?;
+                } else {
+                    state.install_required = true;
+                    state.announce(LogLevel::Info, "native", "当前组件尚未获得授权");
+                    state.problem = None;
                 }
             }
-            Ok(true)
+            Err(error) => {
+                state.install_required = true;
+                return Err(error);
+            }
+        },
+        Creating(module, job) if job.is_ready(event) => {
+            let instance = result!(job, Creating(module, job)).inspect_err(|_| {
+                let _ = native::unload(module);
+            })?;
+            state.announce(LogLevel::Info, "native", "原生转换组件已就绪");
+            state.install_required = false;
+            state.install_requested = false;
+            if let Some(digest) = &state.digest {
+                let _ = storage_set(STORAGE_DIGEST, digest);
+            }
+            state.problem = None;
+            state.native = Ready(instance);
         }
         other => {
             state.native = other;
-            Ok(false)
+            return Ok(false);
         }
     }
+    Ok(true)
 }
 
 /// Accept paths copied from Explorer, including quoted paths and level.dat.
 fn unquote_path(value: &str) -> &str {
     let value = value.trim();
-    value.strip_prefix('"').and_then(|value| value.strip_suffix('"')).unwrap_or(value)
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
-fn source_directory(value: &str) -> String {
+fn source_directory(value: &str) -> &str {
     let path = unquote_path(value);
     let file = path.rsplit(['\\', '/']).next().unwrap_or_default();
     if file.eq_ignore_ascii_case("level.dat") && path.len() > file.len() {
-        path[..path.len() - file.len()].to_owned()
+        &path[..path.len() - file.len()]
     } else {
-        path.to_owned()
+        path
     }
 }
 

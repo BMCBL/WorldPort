@@ -1,19 +1,9 @@
-//! Native component discovery and installation.
-//!
-//! The plugin package is a WebAssembly component with no filesystem access, so
-//! the conversion kernel cannot live inside it: the sandbox has no preopens and
-//! a 32 MiB memory ceiling. BMCBL loads a separately approved native library for
-//! the host platform instead, and this module fetches the right one.
-//!
-//! Discovery order is the same as the rest of the ecosystem: the plugin registry
-//! first (it is China-friendly and pins a digest per platform), then the GitHub
-//! release index, then a component baked into the package. Every path ends with a
-//! SHA-256 that BMCBL verifies before the library is loaded.
-
+//! Verify the official registry or the matching GitHub index. The host
+//! still checks the digest and user approval before loading a library.
 use bmcbl_plugin_api::app::{Job, VerifiedDownload, fetch_download_text};
 use bmcbl_plugin_api::native::{self, Platform};
 use bmcbl_plugin_api::prelude::*;
-use semver::Version;
+
 use serde::Deserialize;
 
 /// Registry detail document for this plugin.
@@ -33,28 +23,9 @@ const REPOSITORY: &str = "BMCBL/WorldPort";
 /// Largest native library this plugin will install.
 const MAX_COMPONENT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A native component that matches the host platform.
-pub(super) struct Component {
-    /// Version of the release the library came from.
-    pub(super) version: Version,
-    /// SHA-256 the host verifies before loading the library.
-    sha256: String,
-    /// Verified download to start.
-    request: Option<VerifiedDownload>,
-}
-
-impl Component {
-    /// The digest this component installs under.
-    pub(super) fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
-    /// The verified download describing where to fetch it.
-    pub(super) fn request(&self) -> Option<&VerifiedDownload> {
-        self.request.as_ref()
-    }
-}
-
+// A validated request is the entire component. Never retain a second copy
+// of its digest/version while a download or approval is pending.
+pub(super) const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -95,8 +66,12 @@ struct RegistryAsset {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum RegistrySource {
-    Edgeone { path: String },
-    Github { url: String },
+    Edgeone {
+        path: String,
+    },
+    Github {
+        url: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -115,7 +90,7 @@ pub(super) fn fetch_release_index() -> PluginResult<Job<String>> {
 pub(super) fn registry_component(
     text: &str,
     platform: &Platform,
-) -> PluginResult<Component> {
+) -> PluginResult<VerifiedDownload> {
     let invalid = || plugin_error("native-release", "插件目录中的原生组件信息无效。");
     let release: RegistryRelease = serde_json::from_str(text).map_err(|_| invalid())?;
     if release.schema_version != 1
@@ -125,13 +100,7 @@ pub(super) fn registry_component(
     {
         return Err(invalid());
     }
-    let version = Version::parse(&release.version)
-        .ok()
-        .filter(|version| version.pre.is_empty() && version.build.is_empty())
-        .ok_or_else(invalid)?;
-    if version != Version::parse(env!("CARGO_PKG_VERSION")).expect("package version") {
-        return Err(plugin_error("native-version", "插件目录版本与当前插件不一致，将使用对应 GitHub 发布。"));
-    }
+    require_current(&release.version)?;
     let filename = component_filename(platform)?;
     let asset = release
         .native_assets
@@ -148,69 +117,76 @@ pub(super) fn registry_component(
         .ok_or_else(invalid)?;
     // Only accept the exact locations the registry is allowed to publish, so a
     // compromised document cannot point the download elsewhere.
-    let github = format!("{RELEASE_DOWNLOAD}/v{version}/{filename}");
-    let mirror = mirror_path(&asset.sha256, &filename);
-    let mut has_mirror = false;
-    let mut has_github = false;
-    for source in asset.sources {
-        match source {
-            RegistrySource::Edgeone { path } if path == mirror => has_mirror = true,
-            RegistrySource::Github { url } if url == github => has_github = true,
-            _ => {}
-        }
+    download(filename, asset.sha256, asset.size, Some(asset.sources))
+}
+
+// Cargo validates its own version. Exact equality also rejects alternate
+// spellings, prerelease tags and release indexes for a different build.
+fn require_current(value: &str) -> PluginResult<()> {
+    if value == VERSION && !value.contains(['-', '+']) {
+        Ok(())
+    } else {
+        Err(plugin_error(
+            "native-version",
+            "原生组件版本与当前插件不一致。",
+        ))
     }
-    if !has_github {
-        return Err(invalid());
-    }
-    // Prefer the verified CDN regardless of the source ordering in the index.
-    // Duplicate records must not trigger duplicate network requests.
+}
+
+fn download(
+    filename: String,
+    sha256: String,
+    size: u64,
+    sources: Option<Vec<RegistrySource>>,
+) -> PluginResult<VerifiedDownload> {
+    let github = format!("{RELEASE_DOWNLOAD}/v{VERSION}/{filename}");
+    let mirror = mirror_path(&sha256, &filename);
     let mut urls = Vec::with_capacity(2);
-    if has_mirror {
+    if let Some(sources) = sources {
+        if !sources
+            .iter()
+            .any(|s| matches!(s, RegistrySource::Github { url } if *url == github))
+        {
+            return Err(plugin_error(
+                "native-release",
+                "插件目录缺少对应的 GitHub 发布。",
+            ));
+        }
+        if sources
+            .iter()
+            .any(|s| matches!(s, RegistrySource::Edgeone { path } if *path == mirror))
+        {
+            urls.push(format!("{REGISTRY_ORIGIN}{mirror}"));
+        }
+    } else {
+        // The GitHub fallback may also have an immutable CDN mirror.
         urls.push(format!("{REGISTRY_ORIGIN}{mirror}"));
     }
     urls.push(github);
-    Ok(Component {
-        version,
-        sha256: asset.sha256.clone(),
-        request: Some(VerifiedDownload {
-            urls,
-            filename,
-            sha256: asset.sha256,
-            size: asset.size,
-        }),
+    Ok(VerifiedDownload {
+        urls,
+        filename,
+        sha256,
+        size,
     })
 }
 
 /// Parses a GitHub release index into a component for `platform`.
-pub(super) fn release_component(text: &str, platform: &Platform) -> PluginResult<Component> {
+pub(super) fn release_component(text: &str, platform: &Platform) -> PluginResult<VerifiedDownload> {
     let release: Release = serde_json::from_str(text)
         .map_err(|error| plugin_error("native-release", error.to_string()))?;
-    let version = release
-        .tag_name
-        .strip_prefix('v')
-        .and_then(|tag| Version::parse(tag).ok())
-        .filter(|version| version.pre.is_empty() && version.build.is_empty())
-        .ok_or_else(|| {
-            plugin_error(
-                "native-version",
-                "发布标签必须使用稳定的 vMAJOR.MINOR.PATCH 格式。",
-            )
-        })?;
-    if version != Version::parse(env!("CARGO_PKG_VERSION")).expect("package version") {
-        return Err(plugin_error("native-version", "原生组件发布版本与当前插件不一致。"));
-    }
+    require_current(release.tag_name.strip_prefix('v').unwrap_or_default())?;
     let filename = component_filename(platform)?;
-    let wanted = filename.clone();
     let missing = || {
         plugin_error(
             "native-asset",
-            format!("发布 {version} 尚无已校验的 {filename}。"),
+            format!("发布 {VERSION} 尚无已校验的 {filename}。"),
         )
     };
     let asset = release
         .assets
         .into_iter()
-        .find(|asset| asset.name == wanted)
+        .find(|asset| asset.name == filename)
         .ok_or_else(missing)?;
     let sha256 = asset
         .digest
@@ -219,29 +195,11 @@ pub(super) fn release_component(text: &str, platform: &Platform) -> PluginResult
         .filter(|sha| valid_digest(sha))
         .ok_or_else(missing)?
         .to_owned();
-    let url = format!("{RELEASE_DOWNLOAD}/v{version}/{filename}");
-    let request = asset
+    let size = asset
         .size
         .filter(|size| (1..=MAX_COMPONENT_BYTES).contains(size))
-        .map(|size| VerifiedDownload {
-            // The digest is checked by the plugin against its packaged
-            // component table, and by the host against the downloaded bytes.
-            // Try the canonical immutable CDN path even when discovery fell
-            // back to GitHub; an absent mirror simply falls back to GitHub.
-            urls: vec![
-                format!("{REGISTRY_ORIGIN}{}", mirror_path(&sha256, &wanted)),
-                url,
-            ],
-            filename: wanted.clone(),
-            sha256: sha256.clone(),
-            size,
-        });
-    let request = request.ok_or_else(missing)?;
-    Ok(Component {
-        version,
-        sha256,
-        request: Some(request),
-    })
+        .ok_or_else(missing)?;
+    download(filename, sha256, size, None)
 }
 
 /// Whether this host has a component name at all.
@@ -276,7 +234,10 @@ fn component_filename(platform: &Platform) -> PluginResult<String> {
 
 /// Matches Plugin-Registry's official_mirror_path: <sha256>.<extension>.
 fn mirror_path(sha: &str, filename: &str) -> String {
-    let extension = filename.rsplit('.').next().expect("native filename extension");
+    let extension = filename
+        .rsplit('.')
+        .next()
+        .expect("native filename extension");
     format!("/downloads/official/{PLUGIN_ID}/{sha}.{extension}")
 }
 
@@ -314,8 +275,9 @@ mod tests {
         });
         let host = platform("windows", "x86_64", "msvc");
         let component = release_component(&metadata.to_string(), &host).expect("matching release");
-        assert_eq!(component.sha256(), sha);
-        assert!(component.request().is_some());
+        assert_eq!(component.sha256, sha);
+        assert_eq!(component.size, 1024);
+        assert_eq!(component.urls.len(), 2);
         let mut wrong = metadata;
         wrong["tag_name"] = serde_json::json!("v99.0.0");
         assert!(release_component(&wrong.to_string(), &host).is_err());
@@ -348,15 +310,19 @@ mod tests {
                     ]
                 }]
             });
-            let component = registry_component(&metadata.to_string(), &host).expect("official mirror");
-            assert_eq!(component.request().unwrap().urls, vec![format!("{REGISTRY_ORIGIN}{mirror}"), github.clone()]);
+            let component =
+                registry_component(&metadata.to_string(), &host).expect("official mirror");
+            assert_eq!(
+                component.urls,
+                vec![format!("{REGISTRY_ORIGIN}{mirror}"), github.clone()]
+            );
             let mut wrong = metadata;
             wrong["native_assets"][0]["sources"] = serde_json::json!([
                 {"type": "edgeone", "path": format!("/downloads/official/worldport/{sha}.{filename}")},
                 {"type": "github", "url": github}
             ]);
             let component = registry_component(&wrong.to_string(), &host).unwrap();
-            assert_eq!(component.request().unwrap().urls, vec![github]);
+            assert_eq!(component.urls, vec![github]);
         }
     }
 
@@ -376,7 +342,8 @@ mod tests {
 
     #[test]
     fn platforms_without_a_component_are_rejected_with_their_name() {
-        let error = component_filename(&platform("macos", "x86_64", "gnu")).expect_err("unsupported");
+        let error =
+            component_filename(&platform("macos", "x86_64", "gnu")).expect_err("unsupported");
         assert!(error.message.contains("macos"), "{}", error.message);
         let error = component_filename(&platform("windows", "riscv64", "msvc")).expect_err("arch");
         assert!(error.message.contains("riscv64"), "{}", error.message);
