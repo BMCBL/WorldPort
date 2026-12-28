@@ -66,3 +66,17 @@ catalogs and nothing reads `bedrock-world`'s block table.
 `coverage_baseline.json` pins the conversion result for every catalog pair.
 `core/tests/palette_coverage.rs` fails on a regression and passes an improvement,
 so a refresh that would lose blocks fails the scheduled job instead of landing.
+
+## Launcher runtime and verification
+
+`scripts/sync-vendor.ps1 -BmcblRoot <launcher-checkout> -Revision <commit>`
+synchronizes the three Bedrock Rust libraries and the compact runtime palette.
+`vendor/BMCBL-revision.json` records the immutable launcher revision; raw research
+captures and local build artifacts are not copied. The presence of a per-version
+registry is not a claim that the writer targets that Bedrock release.
+
+`scripts/headless_roundtrip.py --help` describes the optional vanilla integration
+test. Supply your server JAR, Java and a previously accepted EULA. The test uses a
+new temporary world, a loopback-only server and real block assertions, including
+a non-default log axis. Pass the native ABI test executable for the launcher's
+converter path, or the CLI executable for the command-line path.

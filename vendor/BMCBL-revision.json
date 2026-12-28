@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher",
+  "commit": "dab406e660dfe02cc724bdc0d046fff1feaee503",
+  "crates": [
+    "bedrock-nbt",
+    "bedrock-leveldb",
+    "bedrock-world"
+  ]
+}

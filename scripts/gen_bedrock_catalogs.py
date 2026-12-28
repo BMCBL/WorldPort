@@ -80,8 +80,11 @@ def main() -> int:
         target = ROOT / "mappings/data/bedrock" / version / "blocks.json.gz"
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(catalog, separators=(",", ":"), sort_keys=True).encode()
-        with gzip.open(target, "wb", compresslevel=9) as handle:
-            handle.write(payload)
+        output = target
+        raw = payload
+        # Avoid weekly binary churn when only the gzip timestamp would change.
+        if not output.exists() or gzip.decompress(output.read_bytes()) != raw:
+            output.write_bytes(gzip.compress(raw, compresslevel=9, mtime=0))
         manifest[version] = str(target.relative_to(ROOT)).replace("\\", "/")
         print(f"{version}: {len(catalog)} blocks -> {target.relative_to(ROOT)}")
 

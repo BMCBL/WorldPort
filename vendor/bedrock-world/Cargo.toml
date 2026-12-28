@@ -23,6 +23,7 @@ include = [
     "src/**/*.rs",
     "src/**/*.bin",
     "src/**/*.json",
+    "data/block-catalog/**/*",
     "tests/**/*.rs",
     "tests/fixtures/**/*",
     "scripts/**/*.ps1",
@@ -55,9 +56,15 @@ thiserror = "2.0.17"
 tokio = { version = "1.48.0", default-features = false, features = ["rt", "sync"], optional = true }
 walkdir = "2.5.0"
 xxhash-rust = { version = "0.8.16", features = ["xxh3"] }
+zstd = { version = "0.14.0" }
 
 [dev-dependencies]
 criterion = "0.5"
+
+[[bin]]
+name = "bedrock-block-catalog"
+path = "src/bin/bedrock_block_catalog.rs"
+required-features = ["bedrock-leveldb"]
 
 [[bench]]
 name = "world_parse"

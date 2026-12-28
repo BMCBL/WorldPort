@@ -62,8 +62,11 @@ def main(versions: list[str]) -> int:
         target = DATA / version
         target.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(compact(blocks), separators=(",", ":"), sort_keys=True)
-        with gzip.open(target / "blocks.json.gz", "wb", compresslevel=9) as handle:
-            handle.write(payload.encode("utf-8"))
+        output = target / "blocks.json.gz"
+        raw = payload.encode("utf-8")
+        # Avoid weekly binary churn when only the gzip timestamp would change.
+        if not output.exists() or gzip.decompress(output.read_bytes()) != raw:
+            output.write_bytes(gzip.compress(raw, compresslevel=9, mtime=0))
         (target / "version.json").write_text(
             json.dumps(
                 {
