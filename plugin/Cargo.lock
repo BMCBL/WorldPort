@@ -696,10 +696,9 @@ dependencies = [
 
 [[package]]
 name = "worldport-plugin"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "bmcbl_plugin_api",
- "semver",
  "serde",
  "serde_json",
  "worldport-protocol",
@@ -707,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "worldport-protocol"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "postcard",
  "serde",
