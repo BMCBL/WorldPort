@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bmcbl_plugin_api::native::abi::{self, EventWake, NativeModuleApi};
 use worldport_protocol::{
-    Command, ConversionRequest, Edition, Event, EventBatch, Features, PruningPolicy,
-    decode_batch, encode_command,
+    Command, ConversionRequest, Edition, Event, EventBatch, Features, PruningPolicy, decode_batch,
+    encode_command,
 };
 
 static WAKES: AtomicUsize = AtomicUsize::new(0);
@@ -37,12 +37,7 @@ impl Instance {
         };
         let api = api();
         let status = unsafe {
-            (api.create_instance.expect("create_instance"))(
-                std::ptr::null(),
-                0,
-                wake,
-                &mut id,
-            )
+            (api.create_instance.expect("create_instance"))(std::ptr::null(), 0, wake, &mut id)
         };
         assert_eq!(status, abi::OK, "create_instance status");
         assert_ne!(id, 0);
@@ -113,9 +108,14 @@ impl Drop for Instance {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("worldport-native-{name}"));
-    let _ = std::fs::remove_dir_all(&path);
-    path
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "worldport-native-{name}-{}-{nonce}",
+        std::process::id()
+    ))
 }
 
 fn request(source: &Path, target: &Path, edition: Edition) -> ConversionRequest {
@@ -167,7 +167,16 @@ fn abi_converts_a_fixture_world() {
     };
     assert_eq!(info.edition, "java");
     assert_eq!(path, source.display().to_string());
-    assert!(info.total_chunks() >= 1, "fixture has a chunk");
+    // Detect is metadata-only. Verify the region independently, then check
+    // the actual converted chunk count in the completion report below.
+    assert_eq!(info.level_name, "WorldPort Fixture");
+    assert_eq!(info.version, "26.2");
+    assert!(info.dimensions.is_empty());
+    let world = worldport_core::je::JavaWorld::open(&source).expect("open fixture");
+    let chunks = world
+        .chunk_positions(worldport_core::je::JeDimension::Overworld)
+        .expect("enumerate fixture chunks");
+    assert!(!chunks.is_empty(), "fixture has a chunk");
 
     instance.submit(
         2,
@@ -175,13 +184,12 @@ fn abi_converts_a_fixture_world() {
             request: request(&source, &target, Edition::Bedrock),
         },
     );
-    let finished = instance.wait_for(|event| {
-        matches!(event, Event::Finished { .. } | Event::Failed { .. })
-    });
+    let finished =
+        instance.wait_for(|event| matches!(event, Event::Finished { .. } | Event::Failed { .. }));
     let Event::Finished { report } = finished else {
         panic!("conversion failed: {finished:?}");
     };
-    assert!(report.chunks >= 1, "report: {report:?}");
+    assert_eq!(report.chunks, chunks.len() as u64, "report: {report:?}");
     assert!(report.blocks > 0, "report: {report:?}");
     assert_eq!(report.maps, 1);
     assert_eq!(report.target_path, target.display().to_string());
@@ -200,25 +208,38 @@ fn abi_converts_a_fixture_world() {
     assert!(last_report.is_some_and(|report| report.chunks >= 1));
 
     let cancelled_target = temp_dir("cancelled");
-    instance.submit(4, &Command::Start {
-        request: request(&target, &cancelled_target, Edition::Java),
-    });
+    instance.submit(
+        4,
+        &Command::Start {
+            request: request(&target, &cancelled_target, Edition::Java),
+        },
+    );
     instance.cancel(4);
-    let cancelled = instance.wait_for(|event| matches!(
-        event, Event::Cancelled | Event::Finished { .. } | Event::Failed { .. }
-    ));
+    let cancelled = instance.wait_for(|event| {
+        matches!(
+            event,
+            Event::Cancelled | Event::Finished { .. } | Event::Failed { .. }
+        )
+    });
     assert!(matches!(cancelled, Event::Cancelled), "{cancelled:?}");
 
     let java_target = temp_dir("je-no-players");
     let mut no_players = request(&target, &java_target, Edition::Java);
     no_players.features.players = false;
-    instance.submit(5, &Command::Start { request: no_players });
-    let finished = instance.wait_for(|event| matches!(event, Event::Finished { .. } | Event::Failed { .. }));
+    instance.submit(
+        5,
+        &Command::Start {
+            request: no_players,
+        },
+    );
+    let finished =
+        instance.wait_for(|event| matches!(event, Event::Finished { .. } | Event::Failed { .. }));
     let Event::Finished { report } = finished else {
         panic!("Bedrock to Java conversion failed: {finished:?}");
     };
     assert_eq!(report.players, 0);
-    let java = worldport_core::je::world::JavaWorld::open(&java_target).expect("converted Java world");
+    let java =
+        worldport_core::je::world::JavaWorld::open(&java_target).expect("converted Java world");
     assert!(java.player_files().expect("player files").is_empty());
 
     drop(instance);
@@ -227,4 +248,30 @@ fn abi_converts_a_fixture_world() {
     let _ = std::fs::remove_dir_all(&target);
     let _ = std::fs::remove_dir_all(&java_target);
     let _ = std::fs::remove_dir_all(&cancelled_target);
+}
+
+/// The Python harness owns this fresh root and compares markers in real Java.
+#[test]
+#[ignore = "run via scripts/headless_roundtrip.py --native-abi"]
+fn vanilla_headless_conversion() {
+    let root = PathBuf::from(std::env::var_os("WORLDPORT_HEADLESS_ROOT").expect("harness root"));
+    let edition = std::env::var("WORLDPORT_HEADLESS_DIRECTION").expect("direction");
+    let (src, dst, to) = match edition.as_str() {
+        "bedrock" => ("original", "bedrock", Edition::Bedrock),
+        "java" => ("bedrock", "roundtrip", Edition::Java),
+        value => panic!("invalid direction {value}"),
+    };
+    let output = root.join(dst);
+    assert!(!output.exists());
+    let mut spec = request(&root.join(src), &output, to);
+    spec.jobs = 4;
+    if edition == "java" {
+        spec.target_version = Some(std::env::var("WORLDPORT_HEADLESS_VERSION").expect("version"));
+    }
+    let instance = Instance::create();
+    instance.submit(1, &Command::Start { request: spec });
+    let finished = instance.wait_for(|ev| matches!(ev, Event::Finished { .. } | Event::Failed { .. }));
+    let Event::Finished { report } = finished else { panic!("{finished:?}") };
+    assert!(report.chunks > 0 && report.blocks > 0, "{report:?}");
+    println!("Native {edition}: {} chunks, {} blocks.", report.chunks, report.blocks);
 }

@@ -530,9 +530,9 @@ fn structure_start_count(chunk: &NbtTag) -> u64 {
 }
 
 fn render_state(entry: &NbtTag) -> String {
-    let name = entry.get_str("Name").unwrap_or("minecraft:air");
+    let name = crate::je::chunk::palette_id(entry).unwrap_or("<missing-block-id>");
     let Some(properties) = entry
-        .get("Properties")
+        .get("properties").or_else(|| entry.get("Properties"))
         .and_then(|value| value.as_compound())
     else {
         return name.to_string();

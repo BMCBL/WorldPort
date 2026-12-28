@@ -529,7 +529,7 @@ fn read_chunk(
                 "block_states".to_string(),
                 block_states_nbt(
                     vec![compound([("Name", tag_string("minecraft:air"))])],
-                    &[],
+                    &[], target.data_version,
                 ),
             );
             if let Some(biome) = section_biomes(biomes.as_deref(), section_y) {
@@ -677,7 +677,7 @@ fn read_chunk(
         );
         let mut section = IndexMap::new();
         section.insert("Y".to_string(), NbtTag::Byte(section_y));
-        section.insert("block_states".to_string(), block_states_nbt(palette, &indices));
+        section.insert("block_states".to_string(), block_states_nbt(palette, &indices, target.data_version));
         if let Some(biome) = section_biomes(biomes.as_deref(), section_y) {
             section.insert("biomes".to_string(), biome);
         }
@@ -950,7 +950,8 @@ fn palette_entry(state: &MappedState) -> NbtTag {
     NbtTag::Compound(entry)
 }
 
-fn block_states_nbt(palette: Vec<NbtTag>, indices: &[u16]) -> NbtTag {
+fn block_states_nbt(mut palette: Vec<NbtTag>, indices: &[u16], data_version: i32) -> NbtTag {
+    crate::je::chunk::encode_palette(&mut palette, data_version);
     let palette_len = palette.len();
     let mut states = IndexMap::new();
     states.insert("palette".to_string(), tag_list(palette));

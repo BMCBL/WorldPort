@@ -1036,8 +1036,8 @@ fn convert_section(
     if data.is_none_or(<[i64]>::is_empty)
         && let [entry] = palette
         && matches!(
-            entry.get_str("Name").unwrap_or("minecraft:air"),
-            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            crate::je::chunk::palette_id(entry),
+            Some("minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
         )
     {
         return Ok(SectionOutcome {
@@ -1048,9 +1048,10 @@ fn convert_section(
     let entries: Vec<(String, BTreeMap<String, String>)> = palette
         .iter()
         .map(|entry| {
-            let name = entry.get_str("Name").unwrap_or("minecraft:air").to_string();
+            let name = crate::je::chunk::palette_id(entry)
+                .ok_or_else(|| WorldPortError::nbt("Java block palette entry is missing its ID"))?.to_owned();
             let properties = entry
-                .get("Properties")
+                .get("properties").or_else(|| entry.get("Properties"))
                 .and_then(|properties| properties.as_compound())
                 .map(|properties| {
                     properties
@@ -1061,9 +1062,9 @@ fn convert_section(
                         .collect()
                 })
                 .unwrap_or_default();
-            (name, properties)
+            Ok((name, properties))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let bits = palette_bits(entries.len());
     let indices = decode_indices(data, SECTION_BLOCKS, bits);

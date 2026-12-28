@@ -97,17 +97,18 @@ fn palette_chunk(data_version: i32) -> NbtTag {
     for (index, value) in indices.into_iter().enumerate() {
         words[index / 16] |= i64::from(value) << ((index % 16) * 4);
     }
+    let (name, props) = if data_version >= 5023 { ("id", "properties") } else { ("Name", "Properties") };
     let blocks = compound([
         ("palette", tag_list(vec![
-            compound([("Name", tag_string("minecraft:air"))]),
-            compound([("Name", tag_string("minecraft:stone"))]),
+            compound([(name, tag_string("minecraft:air"))]),
+            compound([(name, tag_string("minecraft:stone"))]),
             compound([
-                ("Name", tag_string("minecraft:oak_log")),
-                ("Properties", compound([("axis", tag_string("x"))])),
+                (name, tag_string("minecraft:oak_log")),
+                (props, compound([("axis", tag_string("x"))])),
             ]),
             compound([
-                ("Name", tag_string("minecraft:water")),
-                ("Properties", compound([("level", tag_string("7"))])),
+                (name, tag_string("minecraft:water")),
+                (props, compound([("level", tag_string("7"))])),
             ]),
         ])),
         ("data", NbtTag::LongArray(words)),

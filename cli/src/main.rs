@@ -344,7 +344,7 @@ fn dump_chunk(args: ChunkArgs) -> Result<()> {
                         palette.len() > 1
                             || palette
                                 .first()
-                                .is_some_and(|entry| entry.get_str("Name") != Some("minecraft:air"))
+                                .is_some_and(|entry| worldport_core::je::chunk::palette_id(entry) != Some("minecraft:air"))
                     })
             });
             if let Some(section) = interesting {

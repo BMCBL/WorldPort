@@ -4,6 +4,26 @@ use bedrock_nbt::NbtTag;
 
 use crate::nbt::NbtExt;
 
+/// Vanilla 26.3 accepts a bare ID (wrapped under the empty key in a mixed
+/// NBT list) or a compound with lowercase keys. Older worlds use Name.
+pub fn palette_id(entry: &NbtTag) -> Option<&str> {
+    match entry {
+        NbtTag::String(id) => Some(id),
+        _ => entry.get_str("id").or_else(|| entry.get_str("Name")).or_else(|| entry.get_str("")),
+    }
+}
+
+/// Finalize the homogeneous compound palette after neighbor-state inference.
+/// Leave the legacy representation untouched for worlds through 26.2.
+pub(crate) fn encode_palette(entries: &mut [NbtTag], data_version: i32) {
+    if data_version < 5023 { return; }
+    for entry in entries {
+        for (old, new) in [("Name", "id"), ("Properties", "properties")] {
+            if let Some(value) = entry.remove(old) { entry.set(new, value); }
+        }
+    }
+}
+
 /// Per-chunk statistics gathered without converting anything.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChunkSummary {
@@ -64,7 +84,7 @@ pub fn summarize(chunk: &NbtTag) -> ChunkSummary {
                     palette.len() > 1
                         || palette
                             .first()
-                            .is_some_and(|entry| entry.get_str("Name") != Some("minecraft:air"))
+                            .is_some_and(|entry| palette_id(entry) != Some("minecraft:air"))
                 })
             };
             // 1.18+ `block_states.palette`, 1.13..1.17 `Palette`, older `Blocks`.
