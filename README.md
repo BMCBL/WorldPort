@@ -1,11 +1,15 @@
 # WorldPort
 
 WorldPort 是 BMCBL 的**世界转换工具**：在《Minecraft》基岩版（Bedrock）与 Java 版之间
-双向转换存档，目标是 1:1 —— 方块状态、方块实体、实体与完整 NBT、生物群系、
+双向转换存档，包括方块状态、方块实体、已映射的实体与 NBT、生物群系、
 `level.dat`/游戏规则、玩家、地图、tick 事件与种子。
 
 它基于 [Chunker](https://github.com/HiveGamesOSS/Chunker)（MIT）的转换思路用 Rust
-重写，但**不受 Chunker 的限制**：实体与实体 NBT 是完整转换的，而不是只转绘画/物品展示框。
+重写。支持实体、物品与方块实体的**已映射字段**；来源与目标版本不同，不能保证完整 NBT 或自定义玩法无损。
+
+[转换保真度与验收](docs/conversion-fidelity.md)：哪些内容能保留、哪些会降级，以及如何用原版服务端验证。
+
+[转换后的世界设置与规则](docs/world-settings.md)：保留来源或覆盖世界默认游戏模式、难度和死亡不掉落等设置；含版本差异及原版无头验证方法。
 
 ## 与 Chunker 的差异（目标）
 
@@ -27,7 +31,7 @@ WorldPort 是 BMCBL 的**世界转换工具**：在《Minecraft》基岩版（Be
 ## 项目结构
 
 ```
-core/      worldport-core     转换引擎（JE Anvil + BE LayerDB）
+core/      worldport-core     转换引擎（JE Anvil + BE LevelDB）
 cli/       worldport-cli      无界面工具：inspect / convert / nbt / chunk
 protocol/  worldport-protocol WASM UI ↔ 原生模块的命令/事件协议
 native/    worldport-native   实现 BMCBL 原生插件 ABI 的 DLL（M6）
@@ -284,3 +288,7 @@ Wasm 沙箱没有文件系统，转换在原生组件里执行：`submit_command
 - BMCBL `crates/`：Bedrock 存储实现（`vendor/`，见 `vendor/SYNC.md`）。
 
 本项目自身以 GPL-3.0 发布。
+
+转换安全边界与复验：[0.0.17 验收记录](docs/validation-0.0.17.md)（原版 1.21.8/1.21.11/26.4 与真实地图地形审计）。
+
+原生组件性能与安全提交：[0.0.18 性能验收](docs/native-performance.md)。

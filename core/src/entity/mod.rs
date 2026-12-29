@@ -16,7 +16,9 @@ use crate::mapping::entities::{entity_to_bedrock, entity_to_java};
 use crate::nbt::{NbtExt, TagValue, compound, empty_compound, tag_list, tag_string};
 use crate::report::{ReportBuilder, WarningCode};
 
+mod falling_block;
 pub mod villager;
+use crate::mapping::BlockMapper;
 
 /// Fields copied between editions without translation.
 const SHARED_FIELDS: &[&str] = &[
@@ -43,7 +45,6 @@ const SHARED_FIELDS: &[&str] = &[
     "ChestedHorse",
     "Angry",
     "Strength",
-    "CarriedBlockState",
     "ItemRotation",
     "ItemDropChance",
     "Facing",
@@ -51,7 +52,6 @@ const SHARED_FIELDS: &[&str] = &[
     "Motive",
     "ExplosionRadius",
     "Fuse",
-    "BlockState",
     "poke",
     "Offers",
     "CanPickUpLoot",
@@ -76,6 +76,9 @@ const JAVA_ONLY: &[&str] = &[
     "Health",
     "Item",
     "Equipment",
+    "equipment",
+    "attributes",
+    "Attributes",
     "Brain",
     "Memories",
     "needsFirstTick",
@@ -113,6 +116,8 @@ const BEDROCK_ONLY: &[&str] = &[
     "buoyancy",
     "TargetID",
     "VillagerV2",
+    "Attributes",
+    "ItemInHand",
     "Offers",
 ];
 
@@ -120,7 +125,7 @@ const BEDROCK_ONLY: &[&str] = &[
 ///
 /// `uid` becomes `UniqueID` and must be unique per world.
 #[must_use]
-pub fn java_to_bedrock(je: &NbtTag, uid: i64, report: &mut ReportBuilder) -> Option<NbtTag> {
+pub fn java_to_bedrock(je: &NbtTag, uid: i64, report: &mut ReportBuilder, mapper: &BlockMapper) -> Option<NbtTag> {
     let je_id = je.get_str("id")?;
     if !crate::mapping::is_vanilla(je_id) {
         report.warn(
@@ -141,6 +146,8 @@ pub fn java_to_bedrock(je: &NbtTag, uid: i64, report: &mut ReportBuilder) -> Opt
     }
     let be_id = entity_to_bedrock(je_id);
     let mut out = IndexMap::new();
+    let falling=be_id=="minecraft:falling_block";
+    if falling { falling_block::to_bedrock(je,&mut out,mapper,report)?; }
     out.insert("identifier".to_string(), tag_string(be_id.clone()));
     out.insert("UniqueID".to_string(), NbtTag::Long(uid));
     out.insert(
@@ -194,7 +201,17 @@ pub fn java_to_bedrock(je: &NbtTag, uid: i64, report: &mut ReportBuilder) -> Opt
             );
         }
     }
-    if let Some(items) = je.get_list("ArmorItems")
+    if let Some(equipment) = je.get("equipment") {
+        for (slot, key) in [("mainhand", "Mainhand"), ("offhand", "Offhand")] {
+            if let Some(stack) = equipment.get(slot).and_then(read_java_item) {
+                out.insert(key.to_string(), tag_list(vec![write_bedrock_item(&stack)]));
+            }
+        }
+        let armor: Vec<_> = ["head", "chest", "legs", "feet"].iter()
+            .map(|slot| equipment.get(slot).and_then(read_java_item)
+                .map_or_else(empty_compound, |item| write_bedrock_item(&item))).collect();
+        out.insert("Armor".to_string(), tag_list(armor));
+    } else if let Some(items) = je.get_list("ArmorItems")
         && let Ok(armor) = armor_list(items)
     {
         out.insert("Armor".to_string(), armor);
@@ -216,7 +233,7 @@ pub fn java_to_bedrock(je: &NbtTag, uid: i64, report: &mut ReportBuilder) -> Opt
         }
     }
     for (key, value) in je.as_compound().into_iter().flatten() {
-        if JAVA_ONLY.contains(&key.as_str())
+        if (falling && falling_block::JAVA_KEYS.contains(&key.as_str())) || JAVA_ONLY.contains(&key.as_str())
             || SHARED_FIELDS.contains(&key.as_str())
             || out.contains_key(key)
         {
@@ -285,7 +302,7 @@ pub fn java_to_bedrock(je: &NbtTag, uid: i64, report: &mut ReportBuilder) -> Opt
 
 /// Converts a Bedrock entity payload into a Java entity.
 #[must_use]
-pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i32) -> Option<NbtTag> {
+pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i32, mapper: &BlockMapper) -> Option<NbtTag> {
     let identifier = be.get_str("identifier")?;
     if !crate::mapping::is_vanilla(identifier) {
         report.warn(
@@ -295,9 +312,17 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
         );
         return None;
     }
-    let je_id = entity_to_java(identifier);
+    let je_id = if data_version >= 5023 && identifier == "minecraft:splash_potion" {
+        "minecraft:splash_potion".to_string()
+    } else if identifier == "minecraft:lingering_potion" && data_version < 5023 {
+        "minecraft:potion".to_string()
+    } else {
+        entity_to_java(identifier)
+    };
     let mut out = IndexMap::new();
-    out.insert("id".to_string(), tag_string(je_id));
+    let falling=je_id=="minecraft:falling_block";
+    if falling { falling_block::to_java(be,&mut out,mapper,data_version,report)?; }
+    out.insert("id".to_string(), tag_string(je_id.clone()));
     if let Some(pos) = be.get_list("Pos") {
         out.insert("Pos".to_string(), double_list(pos));
     }
@@ -313,7 +338,7 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
     if let Some(name) = be.get_str("CustomName") {
         out.insert(
             "CustomName".to_string(),
-            tag_string(crate::item::json_text(name)),
+            tag_string(if data_version >= 4318 { name.to_string() } else { crate::item::json_text(name) }),
         );
     }
     if let Some(visible) = be.get("CustomNameVisible") {
@@ -322,27 +347,46 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
     if be.get_bool("IsBaby").unwrap_or(false) {
         out.insert("Age".to_string(), NbtTag::Int(-24000));
     }
-    if be.get("Mainhand").is_some() || be.get("Offhand").is_some() {
-        let hands = vec![
-            read_bedrock_hand(be.get("Mainhand"))
-                .map_or_else(empty_compound, |stack| write_java_item(&stack, data_version)),
-            read_bedrock_hand(be.get("Offhand"))
-                .map_or_else(empty_compound, |stack| write_java_item(&stack, data_version)),
-        ];
-        out.insert("HandItems".to_string(), tag_list(hands));
-    }
-    if let Some(armor) = be.get_list("Armor") {
-        let items: Vec<NbtTag> = armor
-            .iter()
-            .map(|entry| {
-                read_bedrock_item(entry).map_or_else(empty_compound, |stack| write_java_item(&stack, data_version))
-            })
-            .collect();
-        let mut items = items;
-        while items.len() < 4 {
-            items.push(empty_compound());
+    if data_version >= 4318 {
+        let mut equipment = IndexMap::new();
+        for (be_slot, je_slot) in [("Mainhand", "mainhand"), ("Offhand", "offhand")] {
+            if let Some(stack) = read_bedrock_hand(be.get(be_slot)) {
+                equipment.insert(je_slot.to_string(), write_java_item(&stack, data_version));
+            }
         }
-        out.insert("ArmorItems".to_string(), tag_list(items));
+        if let Some(armor) = be.get_list("Armor") {
+            for (index, entry) in armor.iter().enumerate().take(4) {
+                if let Some(stack) = read_bedrock_item(entry) {
+                    let slot = ["head", "chest", "legs", "feet"][index];
+                    equipment.insert(slot.to_string(), write_java_item(&stack, data_version));
+                }
+            }
+        }
+        if !equipment.is_empty() {
+            out.insert("equipment".to_string(), NbtTag::Compound(equipment));
+        }
+    } else {
+        if be.get("Mainhand").is_some() || be.get("Offhand").is_some() {
+            let hands = ["Mainhand", "Offhand"].iter().map(|key| {
+                read_bedrock_hand(be.get(key)).map_or_else(empty_compound, |stack| write_java_item(&stack, data_version))
+            }).collect();
+            out.insert("HandItems".to_string(), tag_list(hands));
+        }
+        if let Some(armor) = be.get_list("Armor") {
+            let items = (0..4).rev().map(|index| armor.get(index).and_then(read_bedrock_item)
+                .map_or_else(empty_compound, |stack| write_java_item(&stack, data_version))).collect();
+            out.insert("ArmorItems".to_string(), tag_list(items));
+        }
+    }
+    // ThrowableItemProjectile uses Item in Java; preserve the source item when
+    // the Bedrock projectile stores it in ItemInHand instead.
+    if matches!(je_id.as_str(), "minecraft:snowball" | "minecraft:egg" | "minecraft:ender_pearl" |
+        "minecraft:experience_bottle" | "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion") {
+        if let Some(stack) = be.get("ItemInHand").and_then(read_bedrock_item) {
+            out.insert("Item".to_string(), write_java_item(&stack, data_version));
+        }
+    } else if be.get("ItemInHand").and_then(read_bedrock_item).is_some() {
+        report.warn(WarningCode::DroppedField, "ItemInHand", "entity-specific ItemInHand has no proven Java equivalent");
     }
     if let Some(item) = be.get("Item")
         && let Some(stack) = read_bedrock_item(item)
@@ -354,8 +398,11 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
     {
         out.insert("Health".to_string(), NbtTag::Float(health));
     }
-    if let Some(attributes) = write_java_attributes(be) {
-        out.insert("attributes".to_string(), attributes);
+    if let Some(attributes) = write_java_attributes(be, report, data_version) {
+        out.insert(if data_version >= 4080 { "attributes" } else { "Attributes" }.to_string(), attributes);
+    }
+    if let Some(absorption) = be.get_list("Attributes").and_then(|list| list.iter().find(|a| a.get_str("Name") == Some("minecraft:absorption"))).and_then(|a| a.get_f64("Current")) {
+        out.insert("AbsorptionAmount".to_string(), NbtTag::Float(absorption as f32));
     }
     if data_version >= crate::item::COMPONENTS_DATA_VERSION {
         if let Some(effects) = write_java_effects(be) {
@@ -392,7 +439,7 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
         }
     }
     for (key, value) in be.as_compound().into_iter().flatten() {
-        if BEDROCK_ONLY.contains(&key.as_str())
+        if (falling && matches!(key.as_str(),"FallingBlock"|"Time")) || BEDROCK_ONLY.contains(&key.as_str())
             || SHARED_FIELDS.contains(&key.as_str())
             || out.contains_key(key)
         {
@@ -452,8 +499,20 @@ fn write_bedrock_attributes(je: &NbtTag) -> Option<NbtTag> {
             .get_f64("base")
             .or_else(|| attribute.get_f64("Base"))
             .unwrap_or(0.0);
+        let simple = name.strip_prefix("minecraft:").unwrap_or(name).strip_prefix("generic.")
+            .unwrap_or(name.strip_prefix("minecraft:").unwrap_or(name));
+        let be_name = match simple {
+            "max_health" => "minecraft:health",
+            "movement_speed" => "minecraft:movement",
+            "attack_damage" => "minecraft:attack_damage",
+            "follow_range" => "minecraft:follow_range",
+            "knockback_resistance" => "minecraft:knockback_resistance",
+            "luck" => "minecraft:luck",
+            "jump_strength" | "horse.jump_strength" => "minecraft:horse.jump_strength",
+            _ => continue,
+        };
         let mut entry = IndexMap::new();
-        entry.insert("Name".to_string(), tag_string(name));
+        entry.insert("Name".to_string(), tag_string(be_name));
         entry.insert("Base".to_string(), NbtTag::Float(base as f32));
         entry.insert("Current".to_string(), NbtTag::Float(base as f32));
         entry.insert("DefaultMax".to_string(), NbtTag::Float(base.max(0.0) as f32 + 1024.0));
@@ -477,25 +536,37 @@ fn write_bedrock_attributes(je: &NbtTag) -> Option<NbtTag> {
 }
 
 /// Bedrock attributes → Java `attributes` list.
-fn write_java_attributes(be: &NbtTag) -> Option<NbtTag> {
+fn write_java_attributes(be: &NbtTag, report: &mut ReportBuilder, data_version: i32) -> Option<NbtTag> {
     let list = be.get_list("Attributes")?;
-    let entries: Vec<NbtTag> = list
-        .iter()
-        .filter_map(|attribute| {
-            let name = attribute.get_str("Name")?;
-            let base = attribute
-                .get_f64("Base")
-                .or_else(|| attribute.get_f64("Current"))
-                .unwrap_or(0.0);
-            Some(compound([
-                (
-                    "id",
-                    tag_string(name.replace("minecraft:health", "minecraft:max_health")),
-                ),
-                ("base", NbtTag::Double(base)),
-            ]))
-        })
-        .collect();
+    let entries: Vec<NbtTag> = list.iter().filter_map(|attribute| {
+        let name = attribute.get_str("Name")?;
+        // Semantic equivalents confirmed by Java's attribute registry. In
+        // particular lava/underwater speed have different meanings from the
+        // Java water_movement_efficiency multiplier and cannot be copied.
+        let modern = match name {
+            "minecraft:health" => "max_health",
+            "minecraft:movement" => "movement_speed",
+            "minecraft:attack_damage" => "attack_damage",
+            "minecraft:follow_range" => "follow_range",
+            "minecraft:knockback_resistance" => "knockback_resistance",
+            "minecraft:luck" => "luck",
+            "minecraft:horse.jump_strength" => "jump_strength",
+            "minecraft:absorption" => return None,
+            _ => {
+                report.warn(WarningCode::DroppedField, name, "Bedrock attribute has no verified Java equivalent");
+                return None;
+            }
+        };
+        let base = attribute.get_f64("Base").or_else(|| attribute.get_f64("Current"))?;
+        if !base.is_finite() { return None; }
+        if data_version >= 4080 {
+            Some(compound([("id", tag_string(format!("minecraft:{modern}"))), ("base", NbtTag::Double(base))]))
+        } else {
+            let legacy = if modern == "jump_strength" { "minecraft:horse.jump_strength".to_string() }
+                else { format!("minecraft:generic.{modern}") };
+            Some(compound([("Name", tag_string(legacy)), ("Base", NbtTag::Double(base))]))
+        }
+    }).collect();
     (!entries.is_empty()).then(|| tag_list(entries))
 }
 
@@ -518,11 +589,9 @@ fn double_list(values: &[NbtTag]) -> NbtTag {
 }
 
 fn armor_list(items: &[NbtTag]) -> Result<NbtTag, ()> {
-    let converted: Vec<NbtTag> = items
-        .iter()
-        .map(|entry| {
-            read_java_item(entry).map_or_else(empty_compound, |stack| write_bedrock_item(&stack))
-        })
+    let converted: Vec<NbtTag> = (0..4).rev()
+        .map(|index| items.get(index).and_then(read_java_item)
+            .map_or_else(empty_compound, |stack| write_bedrock_item(&stack)))
         .collect();
     Ok(tag_list(converted))
 }
@@ -622,6 +691,10 @@ pub fn chunk_of(nbt: &NbtTag) -> Option<(i32, i32)> {
 mod tests {
     use super::*;
 
+    fn mapper() -> BlockMapper {
+        BlockMapper::new(crate::mapping::JavaCatalog::bundled("26.4").unwrap().to_catalog(),crate::mapping::bedrock_catalog())
+    }
+
     fn report() -> ReportBuilder {
         ReportBuilder::new("java", "bedrock", "test", "test")
     }
@@ -662,6 +735,7 @@ mod tests {
             (
                 "ArmorItems",
                 tag_list(vec![
+                    empty_compound(), empty_compound(), empty_compound(),
                     crate::item::write_java_item(
                         &crate::item::ItemStack {
                             id: "minecraft:iron_helmet".to_string(),
@@ -670,14 +744,11 @@ mod tests {
                         },
                         4903,
                     ),
-                    empty_compound(),
-                    empty_compound(),
-                    empty_compound(),
                 ]),
             ),
         ]);
         let mut report = report();
-        let be = java_to_bedrock(&je, 42, &mut report).expect("entity converts");
+        let be = java_to_bedrock(&je, 42, &mut report, &mapper()).expect("entity converts");
         assert_eq!(be.get_str("identifier"), Some("minecraft:zombie"));
         assert_eq!(be.get_int("UniqueID"), Some(42));
         assert_eq!(be.get_bool("IsBaby"), Some(true));
@@ -694,26 +765,43 @@ mod tests {
             armor[0].get_str("Name"),
             Some("minecraft:iron_helmet")
         );
-        let back = bedrock_to_java(&be, &mut report, 4903).expect("entity returns");
+        let back = bedrock_to_java(&be, &mut report, 4903, &mapper()).expect("entity returns");
         assert_eq!(back.get_str("id"), Some("minecraft:zombie"));
         let pos = back.get_list("Pos").expect("pos");
         assert_eq!(pos[0].as_f64_value(), Some(10.5));
         assert_eq!(back.get_int("Age"), Some(-24000));
         assert_eq!(
-            back.get_list("HandItems")
-                .and_then(|items| items.first())
+            back.get("equipment")
+                .and_then(|equipment| equipment.get("mainhand"))
                 .and_then(|item| item.get_str("id")),
             Some("minecraft:iron_sword")
         );
     }
 
     #[test]
+    fn modern_entity_attributes_keep_only_semantic_equivalents() {
+        let mut report = report();
+        let attributes = [("minecraft:health", 20.0), ("minecraft:movement", 0.25),
+            ("minecraft:absorption", 2.0), ("minecraft:underwater_movement", 0.1),
+            ("minecraft:lava_movement", 0.05)]
+            .into_iter().map(|(name, base)| compound([("Name", tag_string(name)),
+                ("Base", NbtTag::Float(base)), ("Current", NbtTag::Float(base))])).collect();
+        let entity = compound([("identifier", tag_string("minecraft:zombie")), ("Attributes", tag_list(attributes))]);
+        let converted = bedrock_to_java(&entity, &mut report, 5136, &mapper()).unwrap();
+        let attrs = converted.get_list("attributes").unwrap();
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].get_str("id"), Some("minecraft:max_health"));
+        assert_eq!(attrs[1].get_str("id"), Some("minecraft:movement_speed"));
+        assert_eq!(converted.get_f64("AbsorptionAmount"), Some(2.0));
+        assert!(converted.get("Attributes").is_none());
+    }
+    #[test]
     fn experience_orb_uses_bedrock_identifier() {
         let je = compound([
             ("id", tag_string("minecraft:experience_orb")),
             ("Pos", tag_list(vec![NbtTag::Double(0.0), NbtTag::Double(64.0), NbtTag::Double(0.0)])),
         ]);
-        let be = java_to_bedrock(&je, 7, &mut report()).expect("orb converts");
+        let be = java_to_bedrock(&je, 7, &mut report(), &mapper()).expect("orb converts");
         assert_eq!(be.get_str("identifier"), Some("minecraft:xp_orb"));
     }
 
@@ -730,7 +818,7 @@ mod tests {
                 ])]),
             ),
         ]);
-        let legacy = bedrock_to_java(&be, &mut report(), 3700).expect("legacy entity");
+        let legacy = bedrock_to_java(&be, &mut report(), 3700, &mapper()).expect("legacy entity");
         assert!(legacy.get("active_effects").is_none());
         assert_eq!(
             legacy
@@ -739,7 +827,7 @@ mod tests {
                 .and_then(|effect| effect.get_int("Id")),
             Some(1)
         );
-        let modern = bedrock_to_java(&be, &mut report(), 4903).expect("modern entity");
+        let modern = bedrock_to_java(&be, &mut report(), 4903, &mapper()).expect("modern entity");
         assert_eq!(
             modern
                 .get_list("active_effects")

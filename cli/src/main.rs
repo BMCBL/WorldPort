@@ -201,6 +201,9 @@ struct ConvertArgs {
     /// Stop after this many chunks (testing aid).
     #[arg(long)]
     limit_chunks: Option<usize>,
+    /// JSON file of world setting overrides. Omitted fields preserve source values.
+    #[arg(long, value_name = "JSON")]
+    world_settings: Option<PathBuf>,
     /// Which Java player becomes Bedrock's local player (UUID or prefix).
     ///
     /// Defaults to the world's own single-player owner, so local maps to local.
@@ -824,12 +827,18 @@ fn print_text(report: &InspectReport) {
 }
 
 fn convert(args: ConvertArgs) -> Result<()> {
+    let settings: worldport_core::convert::settings::WorldSettings = if let Some(path) = &args.world_settings {
+        let file=std::fs::File::open(path).with_context(||format!("open {}",path.display()))?;
+        serde_json::from_reader(file).with_context(||format!("invalid WorldPort settings in {}",path.display()))?
+    } else {Default::default()};
+    settings.validate(true).map_err(anyhow::Error::msg)?;
     if args.dry_run {
         let edition = detect_edition(&args.source)?;
         let target = args.to.unwrap_or(match edition {
             Edition::Java => Edition::Bedrock,
             Edition::Bedrock => Edition::Java,
         });
+        if target == Edition::Bedrock {settings.validate_bedrock().map_err(anyhow::Error::msg)?;}
         let world = match edition {
             Edition::Java => {
                 let world = JavaWorld::open(&args.source)?;
@@ -872,6 +881,7 @@ fn convert(args: ConvertArgs) -> Result<()> {
     plan.overwrite = args.overwrite;
     plan.chunk_limit = args.limit_chunks;
     plan.player = args.player.clone();
+    plan.settings = settings;
     let options = ConversionOptions::default();
     let report = worldport_core::convert::run(&plan, &options)?;
     let json = serde_json::to_string_pretty(&report)?;

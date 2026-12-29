@@ -58,18 +58,28 @@ impl Events {
         }
     }
 
-    fn publish(&self, event: Event) {
+    fn publish(&self, event: Event) { self.publish_many(std::iter::once(event)); }
+
+    // Stage and worker counts describe one sampling instant. Publish the pair
+    // under one queue lock and issue a single wake, without dropping either
+    // event or relying on the host to continuously poll.
+    fn publish_many(&self, events: impl IntoIterator<Item=Event>) {
         let Ok(mut pending) = self.pending.lock() else {
             return;
         };
-        if pending.events.len() >= EVENTS {
-            pending.events.pop_front();
-            pending.gap = true;
+        let mut pushed=false;
+        for event in events {
+            if pending.events.len() >= EVENTS {
+                pending.events.pop_front();
+                pending.gap = true;
+            }
+            pending.sequence += 1;
+            let sequence = pending.sequence;
+            pending.events.push_back(SequencedEvent { sequence, event });
+            pushed=true;
         }
-        pending.sequence += 1;
-        let sequence = pending.sequence;
-        pending.events.push_back(SequencedEvent { sequence, event });
         drop(pending);
+        if !pushed {return;}
         if let Some(wake) = self.wake {
             // SAFETY: the host leases the callback until destroy joined the worker.
             unsafe { wake(self.context as *mut c_void) };
@@ -219,7 +229,7 @@ impl Session {
         self.cancel.store(true, Ordering::Relaxed);
         drop(self.inbox);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            if worker.join().is_err() {return abi::INTERNAL;}
         }
         abi::OK
     }
@@ -303,16 +313,8 @@ fn run(
             });
         }
         Command::OpenOutput { path } => {
-            let path = Path::new(&path);
-            if path.is_file() {
-                open_folder(
-                    path.parent()
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new(".")),
-                );
-            } else {
-                open_folder(path);
-            }
+            let error = reveal_output(Path::new(&path)).err().map(|error| error.to_string());
+            events.publish(Event::OutputOpened { path, error });
         }
     }
 }
@@ -343,7 +345,12 @@ fn start_conversion(
     let started = Instant::now();
     let progress = progress_sink(events, state);
     let options = ConversionOptions::with_cancel(Arc::clone(cancel)).with_progress(progress);
-    let outcome = plan.and_then(|plan| convert::run(&plan, &options));
+    // Catch converter panics on its dedicated worker, not on the ABI caller's
+    // thread. RAII staging output is removed during unwind and the instance
+    // remains usable instead of keeping its busy slot forever.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        plan.and_then(|plan| convert::run(&plan, &options))
+    })).unwrap_or_else(|_|Err(WorldPortError::other("conversion worker panicked; no completed output was published")));
 
     let mut current = state.lock().unwrap_or_else(|error| error.into_inner());
     current.running = false;
@@ -354,13 +361,13 @@ fn start_conversion(
             let summary = summarize(&report, &target_path, started);
             current.last_report = Some(summary.clone());
             current.warnings = summary.warnings.clone();
-            if !summary.warnings.is_empty() {
-                events.publish(Event::Warnings {
-                    rows: summary.warnings.clone(),
-                    unmapped_total: summary.unmapped_total,
-                });
-            }
-            events.publish(Event::Log {
+            // The snapshot is complete before waking the host.
+            drop(current);
+            let warning=(!summary.warnings.is_empty()).then(|| Event::Warnings {
+                rows: summary.warnings.clone(),
+                unmapped_total: summary.unmapped_total,
+            });
+            let log=Event::Log {
                 level: "info".to_string(),
                 message: format!(
                     "转换完成：{} 个区块，{} 个方块，耗时 {:.1} s",
@@ -368,13 +375,15 @@ fn start_conversion(
                     summary.blocks,
                     summary.elapsed_ms as f64 / 1000.0
                 ),
-            });
-            events.publish(Event::Finished { report: summary });
+            };
+            events.publish_many(warning.into_iter().chain([log,Event::Finished {report:summary}]));
         }
         Err(WorldPortError::Cancelled) => {
+            drop(current);
             events.publish(Event::Cancelled);
         }
         Err(error) => {
+            drop(current);
             events.publish(Event::Failed {
                 message: error.to_string(),
             });
@@ -456,14 +465,17 @@ fn progress_sink(
             current.elapsed_ms = elapsed_ms;
             current.eta_ms = eta_ms(progress.done, total, stage_ms);
         }
-        events.publish(Event::Stage {
+        let stage_event=Event::Stage {
             stage: progress.stage,
             done: progress.done,
             total,
             message: progress.message.unwrap_or_default(),
             elapsed_ms,
             eta_ms: eta_ms(progress.done, total, stage_ms),
-        });
+        };
+        events.publish_many(std::iter::once(stage_event).chain(
+            progress.workers.map(|(active,total)|Event::Workers {active,total})
+        ));
     })
 }
 
@@ -478,6 +490,7 @@ fn build_plan(request: &ConversionRequest) -> CoreResult<ConversionPlan> {
     });
     plan.target_version = request.target_version.clone();
     plan.features = features(&request.features);
+    plan.settings = request.settings;
     plan.pruning = pruning(&request.pruning);
     plan.jobs = usize::try_from(request.jobs).unwrap_or(0);
     plan.compression_level = request.compression_level.min(9);
@@ -551,19 +564,76 @@ fn pick_folder(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
-fn open_folder(path: &Path) {
+fn output_folder(path: &Path) -> std::io::Result<PathBuf> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.is_dir() {
+        Ok(path.to_path_buf())
+    } else if metadata.is_file() {
+        Ok(path.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")).to_path_buf())
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a world folder or archive"))
+    }
+}
+
+/// Reveal an archive in the OS file manager, not its associated application.
+/// Directory output opens the actual world folder. Linux has no universal
+/// reveal-file operation and falls back to the containing folder.
+fn reveal_output(path: &Path) -> std::io::Result<()> {
+    let folder = output_folder(path)?;
+    if path.is_file() {
+        #[cfg(target_os = "windows")]
+        {
+            return std::process::Command::new("explorer").arg("/select,").arg(path).spawn().map(|_| ());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return std::process::Command::new("open").arg("-R").arg(path).spawn().map(|_| ());
+        }
+    }
+    open_folder(&folder)
+}
+fn open_folder(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     let program = "explorer";
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(all(unix, not(target_os = "macos")))]
     let program = "xdg-open";
-    let _ = std::process::Command::new(program).arg(path).spawn();
+    std::process::Command::new(program).arg(path).spawn().map(|_| ())
 }
 
 #[cfg(test)]
 mod event_tests {
     use super::*;
+
+    #[test]
+    fn related_events_use_one_wake_without_losing_sequence() {
+        use std::sync::atomic::AtomicUsize;
+        static WAKES:AtomicUsize=AtomicUsize::new(0);
+        unsafe extern "C" fn wake(_: *mut c_void) {WAKES.fetch_add(1,Ordering::Relaxed);}
+        let events=Events::new(EventWake{context:std::ptr::null_mut(),notify:Some(wake)});
+        events.publish_many((0..3).map(|active|Event::Workers{active,total:3}));
+        assert_eq!(WAKES.load(Ordering::Relaxed),1);
+        let result=events.read_batch(abi::MAX_EVENT_BATCH).unwrap();
+        let batch=worldport_protocol::decode_batch(&result).unwrap();
+        assert_eq!(batch.events.len(),3);
+        for (i,item) in batch.events.iter().enumerate(){
+            assert_eq!(item.sequence,i as u64+1);
+            assert!(matches!(item.event,Event::Workers{active,total:3} if active==i as u32));
+        }
+    }
+
+    #[test]
+    fn output_location_requires_an_existing_folder_or_file() {
+        let root = std::env::temp_dir();
+        let current_file = std::env::current_exe().unwrap();
+        assert_eq!(output_folder(&root).unwrap(), root);
+        assert_eq!(output_folder(&current_file).unwrap(), current_file.parent().unwrap());
+        let missing = root.join(format!("worldport-output-missing-{}", std::process::id()));
+        assert!(!missing.exists());
+        assert!(output_folder(&missing).is_err());
+    }
 
     #[test]
     fn retrying_a_short_buffer_after_overflow_keeps_gap_and_order() {

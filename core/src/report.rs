@@ -120,7 +120,8 @@ pub struct Counters {
     pub maps: u64,
     /// Subchunks written (Bedrock) or sections written (Java).
     pub sections: u64,
-    /// Biome cells written.
+    /// Logical spatial biome cells written, including singleton palettes.
+    /// Excludes Java 26.4's auxiliary noise grid.
     pub biome_cells: u64,
     /// Scheduled ticks written.
     pub ticks: u64,
@@ -140,6 +141,7 @@ impl Counters {
         self.players += other.players;
         self.maps += other.maps;
         self.sections += other.sections;
+        self.neighbour_states += other.neighbour_states;
         self.biome_cells += other.biome_cells;
         self.ticks += other.ticks;
         self.village_interests += other.village_interests;

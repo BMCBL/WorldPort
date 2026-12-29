@@ -24,6 +24,12 @@ pub struct BedrockWorldSummary {
     pub game_type: i64,
     /// `Difficulty`.
     pub difficulty: i64,
+    /// Only present source settings; missing tags are not invented.
+    #[serde(default)]
+    pub settings: worldport_protocol::WorldSettings,
+    /// Hardcore worlds require survival and hard difficulty.
+    #[serde(default)]
+    pub hardcore: bool,
     /// Chunk totals per dimension.
     pub overworld_chunks: usize,
     /// Nether chunk total.
@@ -89,6 +95,8 @@ fn metadata(level_dat: &bedrock_world::LevelDatDocument) -> Result<BedrockWorldS
         storage_version: root.get_int("StorageVersion").unwrap_or(0),
         game_type: root.get_int("GameType").unwrap_or(0),
         difficulty: root.get_int("Difficulty").unwrap_or(0),
+        settings: crate::convert::settings::from_bedrock(root),
+        hardcore: crate::convert::settings::hardcore(root,true),
         ..BedrockWorldSummary::default()
     })
 }

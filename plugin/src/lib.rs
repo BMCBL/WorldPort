@@ -12,16 +12,24 @@ use bmcbl_plugin_api::app::{Job, VerifiedDownload, download_verified};
 use bmcbl_plugin_api::native::{self, InstanceHandle, ModuleHandle, Platform, RequestId};
 use bmcbl_plugin_api::prelude::*;
 use worldport_protocol::{
-    Command, ConversionRequest, Edition, Event, EventBatch, Features, PruningPolicy, ReportSummary,
-    WarningRow, WorldInfo, decode_batch, encode_command,
+    Command, ConversionRequest, Difficulty, Edition, Event, EventBatch, Features, GameMode,
+    PruningPolicy, ReportSummary, WarningRow, WorldInfo, WorldSettings, decode_batch,
+    encode_command,
 };
 
 mod page;
 mod updates;
 
 const PAGE_ID: &str = "convert";
+const OPTIONS_PAGE_ID: &str = "conversion-options";
+const RULES_PAGE_ID: &str = "conversion-world-settings";
+const LOG_PAGE_ID: &str = "conversion-log";
+const WARNINGS_PAGE_ID: &str = "conversion-warnings";
+const CANCEL_PAGE_ID: &str = "conversion-cancel";
+const LOG_PAGE_SIZE: usize = 9;
+const WARNING_PAGE_SIZE: usize = 4;
 const EVENT_WAIT_MS: u32 = 10_000;
-const LOG_LINES: usize = 24;
+const LOG_LINES: usize = 120;
 // Migration only: paths are no longer persisted across plugin instances.
 const LEGACY_STORAGE_SOURCE: &str = "last_source";
 const LEGACY_STORAGE_TARGET: &str = "last_target";
@@ -61,6 +69,26 @@ enum Browse {
     Target,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Interrupted {
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+struct PhaseRecord {
+    stage: String,
+    done: u64,
+    total: u64,
+    elapsed_ms: u64,
+}
+
+#[derive(Debug)]
+struct LogRecord {
+    level: LogLevel,
+    message: String,
+}
+
 #[derive(Default)]
 struct State {
     native: Native,
@@ -78,6 +106,8 @@ struct State {
     /// Empty for the default target version.
     version: String,
     features: Features,
+    settings: WorldSettings,
+    spawn_radius_input: String,
     show_advanced: bool,
     jobs: u32,
     compression: u32,
@@ -91,8 +121,17 @@ struct State {
     /// Estimated milliseconds left in the current stage; `0` when unknown.
     eta_ms: u64,
     stage_rate: Option<f64>,
-    show_log: bool,
+    /// Real native worker-pool sample, not a configured or predicted count.
+    workers: Option<(u32, u32)>,
+    phases: Vec<PhaseRecord>,
+    cancel_requested: bool,
+    interrupted: Option<Interrupted>,
     warnings: Vec<WarningRow>,
+    unmapped_total: u64,
+    log_page: usize,
+    warning_page: usize,
+    warning_query: String,
+    log_dropped: usize,
 
     report: Option<ReportSummary>,
     message: Option<String>,
@@ -110,8 +149,9 @@ struct State {
     request: Option<RequestId>,
     read: Option<Job<Vec<u8>>>,
     awaiting_snapshot: bool,
+    awaiting_output: Option<String>,
     sequence: u64,
-    log: VecDeque<String>,
+    log: VecDeque<LogRecord>,
 }
 
 thread_local! {
@@ -170,19 +210,79 @@ impl State {
         matches!(self.native, Native::Ready(_))
     }
 
-    fn note(&mut self, message: impl Into<String>) {
-        let message = message.into();
+    fn note(&mut self, level: LogLevel, message: impl Into<String>) {
         if self.log.len() >= LOG_LINES {
             self.log.pop_front();
+            self.log_dropped = self.log_dropped.saturating_add(1);
         }
-        self.log.push_back(message);
+        self.log.push_back(LogRecord {
+            level,
+            message: message.into(),
+        });
+    }
+
+    /// A stage transition is observed, not guessed from the operation's plan.
+    /// Only stages that actually emitted a progress event appear here.
+    fn finish_observed_phase(&mut self, next_elapsed: u64) {
+        if self.stage.is_empty() || self.stage == "start" {
+            return;
+        }
+        let started = self.phases.last().map_or(0, |p| p.elapsed_ms);
+        self.phases.push(PhaseRecord {
+            stage: self.stage.clone(),
+            done: self.done,
+            total: self.total,
+            elapsed_ms: next_elapsed.max(started),
+        });
+    }
+
+    fn finish_task(&mut self, interruption: Option<Interrupted>) {
+        self.running = false;
+        self.cancel_requested = false;
+        self.workers = None;
+        self.interrupted = interruption;
+        self.stage.clear();
+        self.request = None;
+        self.message = None;
+    }
+
+    fn acknowledge_result(&mut self) {
+        // A successful output already exists. Never suggest reusing its path
+        // for the next run; preserve the source and options for convenience.
+        if self.report.is_some() {
+            self.target.clear();
+        }
+        self.report = None;
+        self.interrupted = None;
+        self.problem = None;
+        self.message = None;
+    }
+
+    fn warning_matches(&self, warning: &WarningRow) -> bool {
+        let query = self.warning_query.trim().to_lowercase();
+        query.is_empty()
+            || [
+                warning.code.as_str(),
+                warning.key.as_str(),
+                warning.message.as_str(),
+                page::warning_label(&warning.code),
+            ]
+            .into_iter()
+            .any(|text| text.to_lowercase().contains(&query))
+    }
+
+    fn warning_count(&self) -> usize {
+        self.warnings
+            .iter()
+            .filter(|warning| self.warning_matches(warning))
+            .count()
     }
 
     /// Records a user-facing note and mirrors it into the host log namespace.
     fn announce(&mut self, level: LogLevel, module: &str, message: impl Into<String>) {
         let message = message.into();
         emit_host_log(level, module, &message);
-        self.note(message);
+        self.note(level, message);
     }
 
     fn platform(&self) -> PluginResult<&Platform> {
@@ -191,12 +291,38 @@ impl State {
             .ok_or_else(|| plugin_error("native-platform", "宿主机平台尚未确定"))
     }
 
+    fn bundled_native(&self) -> bool {
+        self.platform.as_ref().is_some_and(|platform| {
+            option_env!("WORLDPORT_BUNDLED_NATIVE").is_some_and(|platforms| {
+                platforms
+                    .lines()
+                    .any(|key| key.trim() == platform_key(platform))
+            }) && packaged_digest(platform).is_some()
+        })
+    }
+
     fn ensure_native(&mut self) -> PluginResult<()> {
         if !matches!(self.native, Native::Missing) {
             return Ok(());
         }
         if self.platform.is_none() {
             self.native = Native::Resolving(native::platform()?);
+            return Ok(());
+        }
+        if self.install_requested && self.bundled_native() {
+            // Only an explicit button reaches this path. The host checks the
+            // exact packaged bytes/digest and asks the user before loading.
+            let digest = packaged_digest(self.platform()?)
+                .ok_or_else(|| plugin_error("native-digest", "安装包未声明当前平台组件摘要。"))?;
+            self.announce(
+                LogLevel::Info,
+                "native",
+                "请在 BMCBL 授权窗口确认本地原生组件",
+            );
+            self.native = Native::Installing {
+                job: native::request_installed(&digest)?,
+                digest,
+            };
             return Ok(());
         }
         let Some(digest) = self.digest.clone().filter(|_| !self.install_required) else {
@@ -248,15 +374,24 @@ impl State {
     }
 
     fn native_error(&mut self, message: String) {
-        emit_host_log(LogLevel::Warn, "native", &message);
-        self.running = false;
+        self.announce(LogLevel::Warn, "native", &message);
+        if self.running {
+            self.finish_task(Some(Interrupted::Failed));
+        }
         self.detecting = false;
         self.stage.clear();
         self.pending.clear();
         self.browse = None;
         self.awaiting_snapshot = false;
+        self.awaiting_output = None;
         self.install_requested = false;
-        self.problem = Some(message);
+        self.problem = Some(
+            if message.contains("native component approval was not granted") {
+                "未授权原生组件。当前不会加载组件，可以稍后重新校验并授权。".into()
+            } else {
+                message
+            },
+        );
     }
 
     fn dispatch(&mut self, command: Command) -> PluginResult<()> {
@@ -301,12 +436,9 @@ impl State {
                 self.browse = None
             }
             Command::Snapshot => self.awaiting_snapshot = false,
-            Command::Start { .. } => {
-                self.running = false;
-                self.message = None;
-                self.stage.clear();
-            }
-            _ => {}
+            Command::OpenOutput { .. } => self.awaiting_output = None,
+            Command::Start { .. } => self.finish_task(Some(Interrupted::Failed)),
+            Command::Cancel => self.cancel_requested = false,
         }
     }
 
@@ -326,9 +458,71 @@ impl State {
             && self.info.is_some()
             && !self.detecting
             && self.browse.is_none()
+            && self.rule_issue().is_none()
             && !unquote_path(&self.target).is_empty()
     }
 
+    fn rule_issue(&self) -> Option<&'static str> {
+        if !self.features.level_dat {
+            return None;
+        }
+        if self.info.as_ref().is_some_and(|info| info.hardcore)
+            && (self
+                .settings
+                .game_mode
+                .is_some_and(|mode| mode != GameMode::Survival)
+                || self
+                    .settings
+                    .difficulty
+                    .is_some_and(|difficulty| difficulty != Difficulty::Hard))
+        {
+            return Some("来源为极限模式，仅支持保留来源、生存和困难难度。请修正覆盖设置。");
+        }
+        self.radius_issue()
+    }
+
+    fn radius_issue(&self) -> Option<&'static str> {
+        if !self.features.level_dat || self.spawn_radius_input.trim().is_empty() {
+            return None;
+        }
+        match self.spawn_radius_input.trim().parse::<i32>() {
+            Ok(radius) if radius >= 0 && (self.java_target() || radius <= 128) => None,
+            _ if self.java_target() => Some("出生点半径须为非负整数；留空保留来源。"),
+            _ => Some("基岩版出生点半径须为 0–128；留空保留来源。"),
+        }
+    }
+
+    fn effective_settings(&self) -> WorldSettings {
+        if self.features.level_dat {
+            self.settings
+        } else {
+            WorldSettings::default()
+        }
+    }
+
+    /// Immediate UI validation mirrors the final request guard; it does not
+    /// probe, create or overwrite any filesystem path.
+    fn output_issue(&self) -> Option<(&'static str, &'static str)> {
+        let target = unquote_path(&self.target);
+        if target.is_empty() {
+            return None;
+        }
+        if (self.info.is_some() || !self.direction.is_empty())
+            && self.java_target()
+            && target
+                .get(target.len().saturating_sub(8)..)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(".mcworld"))
+        {
+            return Some((
+                "invalid-output",
+                "MCWORLD 地图包仅支持基岩版目标。Java 版请选择文件夹或 ZIP。",
+            ));
+        }
+        if source_directory(&self.source) == target {
+            return Some(("same-path", "源世界与保存位置不能相同，请选择新的路径。"));
+        }
+        None
+    }
     fn set_source(&mut self, value: String) {
         if self.source == value {
             return;
@@ -378,24 +572,17 @@ impl State {
         }
         let source = source_directory(&self.source);
         let target = unquote_path(&self.target);
+        if let Some(message) = self.rule_issue() {
+            return Err(plugin_error("invalid-world-settings", message));
+        }
         if !self.can_start() || source.is_empty() {
             return Err(plugin_error(
                 "missing-path",
                 "请先选择有效的源世界和输出路径。",
             ));
         }
-        if self.java_target()
-            && target
-                .get(target.len().saturating_sub(8)..)
-                .is_some_and(|extension| extension.eq_ignore_ascii_case(".mcworld"))
-        {
-            return Err(plugin_error(
-                "invalid-output",
-                "MCWORLD 地图包仅支持基岩版目标。",
-            ));
-        }
-        if source == target {
-            return Err(plugin_error("same-path", "源存档与输出目录不能相同。"));
+        if let Some((code, message)) = self.output_issue() {
+            return Err(plugin_error(code, message));
         }
         let request = ConversionRequest {
             source: source.to_owned(),
@@ -411,16 +598,24 @@ impl State {
             jobs: self.jobs,
             compression_level: self.compression,
             overwrite: false,
+            settings: self.effective_settings(),
         };
         self.problem = None;
         self.message = Some("正在启动转换…".to_string());
         self.warnings.clear();
-
+        self.unmapped_total = 0;
+        self.warning_query.clear();
+        self.warning_page = 0;
+        self.log_page = 0;
+        self.log.clear();
+        self.log_dropped = 0;
+        self.phases.clear();
         self.elapsed_ms = 0;
         self.eta_ms = 0;
         self.stage_rate = None;
-        self.show_log = false;
-
+        self.workers = None;
+        self.interrupted = None;
+        self.cancel_requested = false;
         self.report = None;
         self.persist_preferences();
         emit_host_log(
@@ -431,9 +626,9 @@ impl State {
                 self.source, self.target, self.jobs, self.compression
             ),
         );
-        self.dispatch(Command::Start { request })?;
         self.request = None;
         self.running = true;
+        self.dispatch(Command::Start { request })?;
         self.stage = "start".to_string();
         self.done = 0;
         self.total = 0;
@@ -441,10 +636,10 @@ impl State {
     }
 
     fn cancel(&mut self) -> PluginResult<()> {
-        if !self.running || self.cancel_job.is_some() {
+        if !self.running || self.cancel_requested || self.cancel_job.is_some() {
             return Ok(());
         }
-        emit_host_log(LogLevel::Info, "convert", "请求取消转换");
+        self.announce(LogLevel::Info, "convert", "请求取消转换");
         if let Some(index) = self
             .pending
             .iter()
@@ -456,10 +651,11 @@ impl State {
         }
         if let (Native::Ready(instance), Some(request)) = (&self.native, self.request) {
             self.cancel_job = Some(native::cancel_command(*instance, request)?);
-            self.message = Some("正在取消…".to_string());
-            return Ok(());
+        } else {
+            self.dispatch(Command::Cancel)?;
         }
-        self.dispatch(Command::Cancel)
+        self.cancel_requested = true;
+        Ok(())
     }
 
     fn apply_batch(&mut self, bytes: &[u8]) -> PluginResult<()> {
@@ -472,6 +668,10 @@ impl State {
             self.apply_event(item.event);
         }
         if gap {
+            self.workers = None;
+            if self.awaiting_output.take().is_some() {
+                self.problem = Some("保存位置的打开结果未确认，可以重试。".into());
+            }
             self.announce(
                 LogLevel::Warn,
                 "native",
@@ -549,8 +749,13 @@ impl State {
                     }
                 } else {
                     self.stage_rate = None;
-
-                    emit_host_log(LogLevel::Info, "convert", &format!("转换阶段：{stage}"));
+                    self.workers = None;
+                    self.finish_observed_phase(elapsed_ms);
+                    self.announce(
+                        LogLevel::Info,
+                        "convert",
+                        format!("转换阶段：{}", page::stage_label(&stage)),
+                    );
                     self.stage = stage;
                 }
                 self.done = done;
@@ -561,10 +766,24 @@ impl State {
                     self.announce(LogLevel::Info, "convert", message);
                 }
             }
-            Event::Warnings { rows, .. } => self.warnings = rows,
+            Event::Workers { active, total } => {
+                if self.running && self.stage == "terrain" && total > 0 && active <= total {
+                    self.workers = Some((active, total));
+                }
+            }
+            Event::Warnings {
+                rows,
+                unmapped_total,
+            } => {
+                self.warnings = rows;
+                self.unmapped_total = unmapped_total;
+            }
             Event::Finished { mut report } => {
-                self.running = false;
-                self.stage.clear();
+                self.finish_observed_phase(report.elapsed_ms);
+                self.finish_task(None);
+                self.problem = None;
+                self.elapsed_ms = report.elapsed_ms;
+                self.unmapped_total = report.unmapped_total;
                 self.warnings = std::mem::take(&mut report.warnings);
                 let message = format!(
                     "转换完成：{} 个区块 / {} 个方块，用时 {:.1} 秒",
@@ -573,22 +792,48 @@ impl State {
                     report.elapsed_ms as f64 / 1000.0
                 );
                 self.announce(LogLevel::Info, "convert", message);
-                self.message = None;
-                let _ = show_toast(ToastKind::Success, "世界转换完成");
+                #[cfg(target_arch = "wasm32")]
+                let _ = show_toast(
+                    if report.clean {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Info
+                    },
+                    if report.clean {
+                        "世界转换完成"
+                    } else {
+                        "转换完成，请查看警告"
+                    },
+                );
                 self.report = Some(report);
             }
             Event::Failed { message } => {
-                emit_host_log(LogLevel::Warn, "convert", &format!("转换失败：{message}"));
-                self.running = false;
-                self.stage.clear();
-                self.message = None;
-                self.problem = Some(message);
+                self.announce(LogLevel::Error, "convert", format!("转换失败：{message}"));
+                self.finish_task(Some(Interrupted::Failed));
+                self.problem = Some(conversion_problem(&message));
             }
             Event::Cancelled => {
-                emit_host_log(LogLevel::Info, "convert", "转换已取消");
-                self.running = false;
-                self.stage.clear();
-                self.message = Some("转换已取消".to_string());
+                self.announce(LogLevel::Info, "convert", "转换已取消");
+                self.finish_task(Some(Interrupted::Cancelled));
+                self.problem = None;
+            }
+            Event::OutputOpened { path, error } => {
+                if self.awaiting_output.as_deref() == Some(&path) {
+                    self.awaiting_output = None;
+                    if self
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| report.target_path == path)
+                    {
+                        if let Some(error) = error {
+                            let message = format!("未能打开保存位置：{error}");
+                            self.announce(LogLevel::Warn, "output", &message);
+                            self.problem = Some(message);
+                        } else {
+                            self.problem = None;
+                        }
+                    }
+                }
             }
             Event::Log { level, message } => {
                 self.announce(protocol_log_level(&level), "native", message);
@@ -602,12 +847,31 @@ impl State {
                 last_report,
             } => {
                 self.awaiting_snapshot = false;
+                // Snapshot recovery contains no elapsed or rate for this
+                // stage. Do not continue displaying stale estimates.
                 self.running = running;
+                if self.stage != stage {
+                    self.stage_rate = None;
+                    self.eta_ms = 0;
+                    self.workers = None;
+                }
                 self.stage = stage;
                 self.done = done;
                 self.total = total;
                 self.warnings = warnings;
-                self.report = last_report.filter(|_| !running);
+                if !running {
+                    self.cancel_requested = false;
+                    if let Some(mut report) = last_report {
+                        self.unmapped_total = report.unmapped_total;
+                        self.warnings = std::mem::take(&mut report.warnings);
+                        self.elapsed_ms = report.elapsed_ms;
+                        self.interrupted = None;
+                        self.report = Some(report);
+                    } else if self.report.is_none() && self.interrupted.is_none() {
+                        self.interrupted = Some(Interrupted::Failed);
+                        self.problem = Some("未收到转换完成的确认，请查看日志。".into());
+                    }
+                }
             }
         }
     }
@@ -626,7 +890,12 @@ impl Plugin for WorldPort {
             }
         });
         Ok(registrations! {
-            page PAGE_ID, title = "基岩版与 Java 版世界互转", tool = Tool::new("世界转换").icon("network").order(10);
+            page PAGE_ID, title = "基岩版与 Java 版世界互转", tool = Tool::new("世界转换").icon("arrow_left_right").order(10);
+            page OPTIONS_PAGE_ID, title = "转换选项";
+            page RULES_PAGE_ID, title = "转换后的世界设置";
+            page LOG_PAGE_ID, title = "转换日志";
+            page WARNINGS_PAGE_ID, title = "转换警告";
+            page CANCEL_PAGE_ID, title = "取消转换";
         })
     }
 
@@ -635,7 +904,17 @@ impl Plugin for WorldPort {
             state.remove_legacy_paths();
             let mut changed = false;
             if let PluginEventKind::Action(action) = &event.kind
-                && event.page_id.as_deref().is_none_or(|page| page == PAGE_ID)
+                && event.page_id.as_deref().is_none_or(|page| {
+                    matches!(
+                        page,
+                        PAGE_ID
+                            | OPTIONS_PAGE_ID
+                            | RULES_PAGE_ID
+                            | LOG_PAGE_ID
+                            | WARNINGS_PAGE_ID
+                            | CANCEL_PAGE_ID
+                    )
+                })
             {
                 match handle_action(state, action) {
                     Ok(action_changed) => changed |= action_changed,
@@ -654,14 +933,26 @@ impl Plugin for WorldPort {
                 && (state.running
                     || state.browse.is_some()
                     || state.detecting
-                    || state.awaiting_snapshot)
+                    || state.awaiting_snapshot
+                    || state.awaiting_output.is_some())
             {
                 state.read = Some(native::read_events(instance, EVENT_WAIT_MS)?);
             }
             Ok(changed)
         })?;
         if changed {
-            invalidate_page(PAGE_ID)?;
+            // Any visible shared dialog must receive the same live snapshot,
+            // including when a conversion finishes while it is open.
+            for page_id in [
+                PAGE_ID,
+                OPTIONS_PAGE_ID,
+                RULES_PAGE_ID,
+                LOG_PAGE_ID,
+                WARNINGS_PAGE_ID,
+                CANCEL_PAGE_ID,
+            ] {
+                invalidate_page(page_id)?;
+            }
         }
         Ok(())
     }
@@ -671,9 +962,34 @@ impl Plugin for WorldPort {
     }
 }
 
+fn open_detail(page_id: &str, title: &str, width: u32, height: u32) -> PluginResult<()> {
+    invalidate_page(page_id)?;
+    let metadata = plugin_metadata!();
+    metadata
+        .modal(page_id)
+        .title(title)
+        .size(width, height)
+        .open(metadata)
+}
+
 fn handle_action(state: &mut State, action: &bmcbl_plugin_api::ActionEvent) -> PluginResult<bool> {
     let value = action.value.as_deref().unwrap_or_default();
-    if state.running && !matches!(action.action_id.as_str(), "cancel" | "show-log") {
+    if state.running
+        && !matches!(
+            action.action_id.as_str(),
+            "cancel"
+                | "confirm-cancel"
+                | "show-log"
+                | "show-warnings"
+                | "log-previous"
+                | "log-next"
+                | "warning-previous"
+                | "warning-next"
+                | "warning-search"
+                | "warning-search-submit"
+                | "warning-clear"
+        )
+    {
         return Ok(false);
     }
     match action.action_id.as_str() {
@@ -693,11 +1009,41 @@ fn handle_action(state: &mut State, action: &bmcbl_plugin_api::ActionEvent) -> P
         "target-input" | "target-input-submit" => {
             // GPUI owns the live input and caret. Only the Start affordance
             // depends on this value; browsing still sends a fresh field seed.
-            let enabled = state.can_start();
+            let previous = (state.can_start(), state.output_issue());
             value.clone_into(&mut state.target);
-            return Ok(enabled != state.can_start());
+            return Ok(previous != (state.can_start(), state.output_issue()));
         }
-        "show-log" => state.show_log = !state.show_log,
+        "show-log" => {
+            state.log_page = 0;
+            open_detail(LOG_PAGE_ID, "转换日志", 700, 560)?;
+        }
+        "show-warnings" => {
+            state.warning_query.clear();
+            state.warning_page = 0;
+            open_detail(WARNINGS_PAGE_ID, "转换警告", 720, 560)?;
+        }
+        "log-previous" => state.log_page = state.log_page.saturating_sub(1),
+        "log-next" => {
+            state.log_page =
+                (state.log_page + 1).min(state.log.len().saturating_sub(1) / LOG_PAGE_SIZE)
+        }
+        "warning-previous" => state.warning_page = state.warning_page.saturating_sub(1),
+        "warning-next" => {
+            state.warning_page = (state.warning_page + 1)
+                .min(state.warning_count().saturating_sub(1) / WARNING_PAGE_SIZE)
+        }
+        "warning-search" | "warning-search-submit" => {
+            if state.warning_query == value {
+                return Ok(false);
+            }
+            state.warning_query = value.to_owned();
+            state.warning_page = 0;
+        }
+        "warning-clear" => {
+            state.warning_query.clear();
+            state.warning_page = 0;
+        }
+        "retry-config" => state.acknowledge_result(),
         "browse-source" | "browse-target" | "browse-zip" | "browse-mcworld" => {
             if state.browse.is_some() {
                 return Ok(false);
@@ -728,16 +1074,91 @@ fn handle_action(state: &mut State, action: &bmcbl_plugin_api::ActionEvent) -> P
             state.version.clear();
         }
         "version" => value.clone_into(&mut state.version),
+        "customize" => {
+            invalidate_page(OPTIONS_PAGE_ID)?;
+            let metadata = plugin_metadata!();
+            metadata
+                .modal(OPTIONS_PAGE_ID)
+                .title("转换选项")
+                .size(640, 600)
+                .open(metadata)?;
+            return Ok(false);
+        }
+        "world-settings" => open_detail(RULES_PAGE_ID, "转换后的世界设置", 700, 560)?,
+        "world-settings-reset" if state.features.level_dat => {
+            state.settings = WorldSettings::default();
+            state.spawn_radius_input.clear();
+        }
+        "rule-gamemode" if state.features.level_dat => {
+            state.settings.game_mode = match value {
+                "survival" => Some(GameMode::Survival),
+                "creative" => Some(GameMode::Creative),
+                "adventure" => Some(GameMode::Adventure),
+                "spectator" => Some(GameMode::Spectator),
+                "" => None,
+                _ => return Ok(false),
+            };
+        }
+        "rule-difficulty" if state.features.level_dat => {
+            state.settings.difficulty = match value {
+                "peaceful" => Some(Difficulty::Peaceful),
+                "easy" => Some(Difficulty::Easy),
+                "normal" => Some(Difficulty::Normal),
+                "hard" => Some(Difficulty::Hard),
+                "" => None,
+                _ => return Ok(false),
+            };
+        }
+        "rule-keep-inventory"
+        | "rule-mob-griefing"
+        | "rule-mob-spawning"
+        | "rule-daylight-cycle"
+        | "rule-weather-cycle"
+            if state.features.level_dat =>
+        {
+            let setting = match value {
+                "" => None,
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => return Ok(false),
+            };
+            let field = match action.action_id.as_str() {
+                "rule-keep-inventory" => &mut state.settings.keep_inventory,
+                "rule-mob-griefing" => &mut state.settings.mob_griefing,
+                "rule-mob-spawning" => &mut state.settings.mob_spawning,
+                "rule-daylight-cycle" => &mut state.settings.daylight_cycle,
+                _ => &mut state.settings.weather_cycle,
+            };
+            *field = setting;
+        }
+        "rule-spawn-radius" | "rule-spawn-radius-submit" if state.features.level_dat => {
+            state.spawn_radius_input = value.to_owned();
+            state.settings.spawn_radius = value
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|radius| *radius >= 0);
+        }
         "advanced" => state.show_advanced = !state.show_advanced,
         "jobs" => state.jobs = value.parse().unwrap_or(0),
         "compression" => state.compression = value.parse().unwrap_or(6),
         "start" => state.start()?,
-        "cancel" => state.cancel()?,
+        "cancel" => {
+            if state.running && !state.cancel_requested {
+                open_detail(CANCEL_PAGE_ID, "取消转换？", 460, 260)?;
+            }
+        }
+        "confirm-cancel" => state.cancel()?,
         "open-output" => {
-            if let Some(report) = &state.report {
-                state.dispatch(Command::OpenOutput {
-                    path: report.target_path.clone(),
-                })?;
+            if let Some(report) = state
+                .report
+                .as_ref()
+                .filter(|_| state.awaiting_output.is_none())
+            {
+                let path = report.target_path.clone();
+                state.awaiting_output = Some(path.clone());
+                state.problem = None;
+                state.dispatch(Command::OpenOutput { path })?;
             }
         }
         // The install card's button: no digest to type, the registry (or the
@@ -1021,6 +1442,210 @@ mod tests {
     }
 
     #[test]
+    fn stage_counts_and_result_state_are_based_on_native_events() {
+        use super::{Interrupted, WarningRow};
+        let mut state = State {
+            native: super::Native::Ready(super::InstanceHandle(0)),
+            running: true,
+            stage: "start".into(),
+            target: "D:/synthetic/converted".into(),
+            ..Default::default()
+        };
+        let tick = |stage: &str, done, total, elapsed_ms, eta_ms| Event::Stage {
+            stage: stage.into(),
+            done,
+            total,
+            message: String::new(),
+            elapsed_ms,
+            eta_ms,
+        };
+        state.apply_event(tick("maps", 0, 0, 100, 0));
+        state.apply_event(tick("terrain", 0, 100, 200, 0));
+        state.apply_event(tick("terrain", 50, 100, 700, 500));
+        assert_eq!(state.phases.len(), 1);
+        assert_eq!(state.phases[0].stage, "maps");
+        assert_eq!(state.stage_rate, Some(100.0));
+        state.apply_event(Event::Workers {
+            active: 5,
+            total: 8,
+        });
+        assert_eq!(state.workers, Some((5, 8)));
+        state.apply_event(Event::Workers {
+            active: 9,
+            total: 8,
+        });
+        assert_eq!(state.workers, Some((5, 8)));
+        state.cancel_requested = true;
+        state.apply_event(tick("level.dat", 0, 0, 900, 0));
+        assert!(state.cancel_requested);
+        assert!(state.stage_rate.is_none());
+        assert!(state.workers.is_none());
+        state.apply_event(Event::Workers {
+            active: 1,
+            total: 8,
+        });
+        assert!(state.workers.is_none());
+        assert_eq!(state.phases[1].done, 50);
+        let warnings = vec![WarningRow {
+            code: "unmapped-block".into(),
+            key: "secret fixture id".into(),
+            count: 12,
+            message: "fixture details".into(),
+        }];
+        state.apply_event(Event::Finished {
+            report: ReportSummary {
+                target_path: state.target.clone(),
+                warnings,
+                clean: false,
+                unmapped_total: 1,
+                elapsed_ms: 1800,
+                ..Default::default()
+            },
+        });
+        assert!(!state.running && !state.cancel_requested && state.interrupted.is_none());
+        assert_eq!(state.unmapped_total, 1);
+        assert_eq!(state.warnings.len(), 1);
+        assert_eq!(state.report.as_ref().unwrap().elapsed_ms, 1800);
+        state.acknowledge_result();
+        assert!(state.target.is_empty());
+        assert!(state.report.is_none());
+        state.target = "D:/synthetic/another".into();
+        state.apply_event(Event::Failed {
+            message: "error from engine".into(),
+        });
+        assert_eq!(state.interrupted, Some(Interrupted::Failed));
+        assert_eq!(state.problem.as_deref(), Some("error from engine"));
+        state.acknowledge_result();
+        assert_eq!(state.target, "D:/synthetic/another");
+        state.apply_event(Event::Cancelled);
+        assert_eq!(state.interrupted, Some(Interrupted::Cancelled));
+        assert!(state.problem.is_none());
+    }
+
+    #[test]
+    fn output_launch_result_never_replaces_successful_conversion_report() {
+        let mut state = State {
+            report: Some(ReportSummary {
+                target_path: "D:/synthetic/result".into(),
+                clean: true,
+                ..Default::default()
+            }),
+            awaiting_output: Some("D:/synthetic/result".into()),
+            ..Default::default()
+        };
+        state.apply_event(Event::OutputOpened {
+            path: "stale".into(),
+            error: Some("wrong".into()),
+        });
+        assert!(state.awaiting_output.is_some());
+        assert!(state.problem.is_none());
+        state.apply_event(Event::OutputOpened {
+            path: "D:/synthetic/result".into(),
+            error: Some("not found".into()),
+        });
+        assert!(state.awaiting_output.is_none());
+        assert!(state.problem.as_deref().unwrap().contains("not found"));
+        assert!(state.report.is_some());
+        assert!(state.interrupted.is_none());
+    }
+
+    #[test]
+    fn rule_overrides_are_explicit_and_validation_does_not_silently_apply_invalid_text() {
+        use super::{Difficulty, GameMode, WorldSettings};
+        let mut state = State {
+            source: "/source".into(),
+            target: "/result".into(),
+            info: Some(WorldInfo {
+                edition: "bedrock".into(),
+                settings: WorldSettings {
+                    game_mode: Some(GameMode::Survival),
+                    difficulty: Some(Difficulty::Normal),
+                    keep_inventory: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(state.can_start());
+        assert_eq!(state.effective_settings(), WorldSettings::default());
+        edit(&mut state, "rule-gamemode", "creative").unwrap();
+        edit(&mut state, "rule-difficulty", "hard").unwrap();
+        edit(&mut state, "rule-keep-inventory", "false").unwrap();
+        assert_eq!(state.settings.game_mode, Some(GameMode::Creative));
+        assert_eq!(state.settings.difficulty, Some(Difficulty::Hard));
+        assert_eq!(state.settings.keep_inventory, Some(false));
+        edit(&mut state, "rule-spawn-radius", "-1").unwrap();
+        assert!(state.rule_issue().is_some());
+        assert!(!state.can_start());
+        assert_eq!(state.start().unwrap_err().code, "invalid-world-settings");
+        edit(&mut state, "rule-spawn-radius", "12").unwrap();
+        assert_eq!(state.settings.spawn_radius, Some(12));
+        assert!(state.can_start());
+        edit(&mut state, "rule-spawn-radius", "129").unwrap();
+        assert!(state.rule_issue().is_none());
+        edit(&mut state, "direction", "bedrock").unwrap();
+        assert!(state.rule_issue().is_some());
+        assert!(!state.can_start());
+        edit(&mut state, "rule-spawn-radius", "128").unwrap();
+        assert!(state.rule_issue().is_none());
+        edit(&mut state, "feature-level-dat", "false").unwrap();
+        assert_eq!(state.effective_settings(), WorldSettings::default());
+        assert!(!edit(&mut state, "rule-keep-inventory", "true").unwrap());
+        edit(&mut state, "feature-level-dat", "true").unwrap();
+        assert_eq!(state.effective_settings().keep_inventory, Some(false));
+        edit(&mut state, "world-settings-reset", "").unwrap();
+        assert_eq!(state.effective_settings(), WorldSettings::default());
+        assert!(state.spawn_radius_input.is_empty());
+        assert_eq!(
+            state.info.as_ref().unwrap().settings.keep_inventory,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn hardcore_sources_do_not_silently_change_requested_mode_or_difficulty() {
+        use super::{Difficulty, GameMode, WorldSettings};
+        let mut state = State {
+            info: Some(WorldInfo {
+                edition: "bedrock".into(),
+                hardcore: true,
+                settings: WorldSettings {
+                    game_mode: Some(GameMode::Survival),
+                    difficulty: Some(Difficulty::Hard),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            source: "/source".into(),
+            target: "/target".into(),
+            ..Default::default()
+        };
+        assert!(state.can_start());
+        edit(&mut state, "rule-gamemode", "creative").unwrap();
+        assert!(state.rule_issue().unwrap().contains("极限模式"));
+        assert!(!state.can_start());
+        edit(&mut state, "rule-gamemode", "survival").unwrap();
+        edit(&mut state, "rule-difficulty", "easy").unwrap();
+        assert!(!state.can_start());
+        edit(&mut state, "rule-difficulty", "hard").unwrap();
+        assert!(state.can_start());
+    }
+
+    #[test]
+    fn existing_archive_failure_is_actionable_and_preserves_the_original_log() {
+        let mut state = State::default();
+        let message =
+            "invalid world: D:/synthetic/result.zip already exists; choose a new output file"
+                .to_owned();
+        state.apply_event(Event::Failed {
+            message: message.clone(),
+        });
+        assert!(state.problem.as_deref().unwrap().contains("未覆盖原有文件"));
+        assert!(state.log.back().unwrap().message.contains(&message));
+    }
+
+    #[test]
     fn reopening_tool_shows_latest_progress_and_result() {
         let mut state = State::default();
         state.apply_event(Event::Stage {
@@ -1091,8 +1716,9 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
             Ok(None) => state.submit = Some((job, command)),
             Err(error) => {
                 state.rejected(&command);
-                state.problem = Some(format!("提交原生命令失败：{}", error.message));
-                emit_host_log(LogLevel::Warn, "native", &error.message);
+                let message = format!("提交原生命令失败：{}", error.message);
+                state.announce(LogLevel::Warn, "native", &message);
+                state.problem = Some(message);
             }
         }
         changed = true;
@@ -1101,9 +1727,12 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
         match job.try_take() {
             Ok(None) => state.cancel_job = Some(job),
             Err(error) => {
-                state.message = None;
-                emit_host_log(LogLevel::Warn, "convert", &error.message);
-                state.problem = Some(format!("取消失败：{}", error.message));
+                state.cancel_requested = false;
+                if state.running {
+                    let message = format!("取消失败：{}", error.message);
+                    state.announce(LogLevel::Warn, "convert", &message);
+                    state.problem = Some(message);
+                }
             }
             _ => {}
         }
@@ -1119,7 +1748,8 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
             Ok(None) => state.read = Some(job),
             Err(error) => {
                 let message = format!("读取原生事件失败：{}", error.message);
-                emit_host_log(LogLevel::Warn, "native", &message);
+                state.awaiting_output = None;
+                state.announce(LogLevel::Warn, "native", &message);
                 state.problem = Some(message);
                 changed = true;
             }
@@ -1130,6 +1760,16 @@ fn advance_jobs(state: &mut State, event: &PluginEvent) -> PluginResult<bool> {
         changed = true;
     }
     Ok(changed)
+}
+
+/// The engine log keeps the complete original cause. Only translate specific
+/// known recoverable failures; unknown errors retain their diagnostic text.
+fn conversion_problem(message: &str) -> String {
+    if message.contains("already exists; choose a new output file") {
+        "保存位置的文件已存在，未覆盖原有文件。请选择新的文件名或保存位置。".into()
+    } else {
+        message.to_owned()
+    }
 }
 
 fn protocol_log_level(level: &str) -> LogLevel {

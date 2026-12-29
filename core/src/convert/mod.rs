@@ -1,10 +1,14 @@
 //! Conversion entry points, options and progress reporting.
 
 mod archive;
+mod directory;
+mod workers;
+pub(crate) mod biome_sections;
 pub mod be_to_je;
 pub mod je_to_be;
 pub mod neighbors;
 pub mod profile;
+pub mod settings;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,6 +190,9 @@ pub struct ConversionPlan {
     /// a full value or a prefix. `None` picks the most recently played player -
     /// never an arbitrary one - and reports the choice.
     pub player: Option<String>,
+    /// Change only explicitly supplied world defaults (not existing player settings).
+    #[serde(default)]
+    pub settings: worldport_protocol::WorldSettings,
 }
 
 impl ConversionPlan {
@@ -204,6 +211,7 @@ impl ConversionPlan {
             overwrite: false,
             chunk_limit: None,
             player: None,
+            settings: Default::default(),
         }
     }
 }
@@ -219,6 +227,9 @@ pub struct Progress {
     pub total: Option<u64>,
     /// Optional detail for the UI.
     pub message: Option<String>,
+    /// Actual active/total chunk-conversion workers at this sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<(u32, u32)>,
 }
 
 impl Progress {
@@ -230,6 +241,7 @@ impl Progress {
             done,
             total,
             message: None,
+            workers: None,
         }
     }
 
@@ -324,6 +336,7 @@ pub fn detect_edition(path: &Path) -> Result<Edition> {
 
 /// Runs a conversion, choosing the direction from the source edition.
 pub fn run(plan: &ConversionPlan, options: &ConversionOptions) -> Result<ConversionReport> {
+    plan.settings.validate(plan.features.level_dat).map_err(WorldPortError::invalid)?;
     let source = detect_edition(&plan.source)?;
     let target = plan.target_edition.unwrap_or(match source {
         Edition::Bedrock => Edition::Java,
@@ -339,7 +352,7 @@ pub fn run(plan: &ConversionPlan, options: &ConversionOptions) -> Result<Convers
     if archive::Output::from_path(&plan.target) != archive::Output::Directory {
         return archive::convert(plan, options, source, target);
     }
-    run_directory(plan, options, source, target)
+    directory::convert(plan, options, source, target)
 }
 
 fn run_directory(plan: &ConversionPlan, options: &ConversionOptions, source: Edition, target: Edition) -> Result<ConversionReport> {

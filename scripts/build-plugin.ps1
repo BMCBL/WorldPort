@@ -1,7 +1,8 @@
 # Builds one plugin package and the selected native modules.
 param(
     [ValidateSet('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')]
-    [string[]]$Targets
+    [string[]]$Targets,
+    [switch]$BundleNative
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,20 +55,40 @@ try {
 
     $previousComponents = $env:WORLDPORT_NATIVE_COMPONENTS
     $previousOut = $env:BMCBL_PLUGIN_PACKAGE_OUT_DIR
+    $previousBundle = $env:WORLDPORT_BUNDLED_NATIVE
     Push-Location (Join-Path $root 'plugin')
     try {
         $env:WORLDPORT_NATIVE_COMPONENTS = ($components | ForEach-Object { "$($_.Platform)=$($_.Digest)" }) -join [Environment]::NewLine
         $env:BMCBL_PLUGIN_PACKAGE_OUT_DIR = Join-Path $root 'dist'
+        $env:WORLDPORT_BUNDLED_NATIVE = if ($BundleNative) { ($components.Platform -join [Environment]::NewLine) } else { $null }
         cargo build --locked --release --target wasm32-wasip2
     } finally {
         $env:WORLDPORT_NATIVE_COMPONENTS = $previousComponents
         $env:BMCBL_PLUGIN_PACKAGE_OUT_DIR = $previousOut
+        $env:WORLDPORT_BUNDLED_NATIVE = $previousBundle
         Pop-Location
     }
 
     $packageVersion = Select-String -LiteralPath 'plugin/Cargo.toml' -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
     if (!$packageVersion) { throw 'Missing WorldPort plugin version' }
     $package = Get-Item -LiteralPath "dist/worldport-$($packageVersion.Matches[0].Groups[1].Value).bmcblx"
+    if ($BundleNative) {
+        # Package-shipped modules are installed unapproved. BMCBL re-hashes the
+        # exact library and asks the operator before loading it.
+        $archive = [System.IO.Compression.ZipFile]::Open($package.FullName, [System.IO.Compression.ZipArchiveMode]::Update)
+        try {
+            foreach ($component in $components) {
+                $library = if ($component.Library.EndsWith('.dll')) { 'module.dll' } else { 'libmodule.so' }
+                $entry = "native/$($component.Platform)/$library"
+                if ($archive.GetEntry($entry)) { throw "Duplicate native entry $entry" }
+                $null = [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, $component.Path, $entry, [System.IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        $package.Refresh()
+    }
     @(
         foreach ($component in $components) {
             $relative = "native/$($component.Platform)/$($component.Library)"

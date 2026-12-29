@@ -1,7 +1,7 @@
 //! Bedrock world writing on top of `bedrock-world`.
 //!
 //! Records are accumulated and committed in batches; subchunks are encoded as
-//! v9 paletted storages, biomes as a quart-resolution `Data3D` payload.
+//! v9 paletted storages, biomes as a block-resolution `Data3D` payload.
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ use bedrock_world::chunk::subchunk::{SubChunk, SubChunkFormat, SubChunkVersion};
 use bedrock_world::chunk::palette::BlockPalette;
 use bedrock_world::world::{CreateOptions, OpenOptions, World};
 use bedrock_world::block::BlockEntity;
-use bedrock_world::{ActorUid, ChunkKey, ChunkPos, ChunkRecordTag, Dimension, encode_data3d_quart};
+use bedrock_world::{ActorUid, ChunkKey, ChunkPos, ChunkRecordTag, Dimension, BiomeStorage, Biome3d};
 use bytes::Bytes;
 use indexmap::IndexMap;
 
@@ -179,8 +179,8 @@ pub struct SectionWrite {
     pub liquid: Option<Vec<u16>>,
     /// Secondary palette.
     pub liquid_palette: Vec<BlockState>,
-    /// Biome ids per 4x4x4 cell (`(y*4+z)*4+x`).
-    pub biomes: [u32; 64],
+    /// Per-block Bedrock biome palette in native XZY order.
+    pub biomes: BiomeStorage,
 }
 
 /// Encodes one section as a v9 subchunk payload.
@@ -219,9 +219,9 @@ pub fn encode_section(section: SectionWrite) -> Result<Bytes> {
         .map_err(|error| WorldPortError::other(format!("encode subchunk {}: {error}", section.y)))
 }
 
-/// Builds the `Data3D` payload (heightmap + 24 quart biome storages).
-pub fn encode_biomes(height_map: &[i16; 256], sections: &[[u32; 64]]) -> Result<Bytes> {
-    let bytes = encode_data3d_quart(height_map, sections)
+/// Builds the `Data3D` payload (heightmap + block-resolution biome storages).
+pub fn encode_biomes(height_map: &[i16; 256], sections: Vec<BiomeStorage>) -> Result<Bytes> {
+    let bytes = Biome3d::new(height_map.to_vec(), sections).and_then(|data| data.encode())
         .map_err(|error| WorldPortError::other(format!("encode Data3D: {error}")))?;
     Ok(Bytes::from(bytes))
 }
@@ -393,7 +393,7 @@ mod tests {
             primary_palette: vec![air(), stone()],
             liquid: None,
             liquid_palette: Vec::new(),
-            biomes: [1; 64],
+            biomes: crate::convert::biome_sections::uniform(1),
         };
         let bytes = encode_section(section).expect("encode");
         assert_eq!(bytes[0], 9);
@@ -414,7 +414,7 @@ mod tests {
             primary_palette: vec![air()],
             liquid: Some(liquid),
             liquid_palette: vec![air(), stone()],
-            biomes: [1; 64],
+            biomes: crate::convert::biome_sections::uniform(1),
         };
         let bytes = encode_section(section).expect("encode");
         assert_eq!(bytes[1], 2, "two storage layers");

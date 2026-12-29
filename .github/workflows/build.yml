@@ -16,18 +16,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Verify player position and respawn schemas
-        run: cargo test --locked -p worldport-core --lib player::tests
-      - name: Verify real world icon encoders
-        run: cargo test --locked -p worldport-core --lib world_icon::tests
-      - name: Verify transactional archive export
-        run: cargo test --locked -p worldport-core --lib convert::archive::tests
-      - name: Verify heightmap and coordinate encoding
-        run: cargo test --locked -p worldport-core --lib convert::be_to_je::tests
-      - name: Verify Bedrock-first terrain and versioned world spawns
-        run: cargo test --locked -p worldport-core --test bedrock_spawn
-      - name: Verify every bundled Java Palette and NBT version
-        run: cargo test --locked -p worldport-core --test version_matrix -- --nocapture
+      - name: Verify native-independent converter and version regressions
+        run: cargo test --locked -p worldport-core --lib --tests --no-fail-fast
+      - name: Verify UI/native wire protocol
+        run: cargo test --locked -p worldport-protocol --lib
 
   native:
     needs: compatibility
@@ -62,9 +54,9 @@ jobs:
           # `rfd` draws the folder picker through GTK and Wayland on Linux, so
           # the native component needs their development headers to link.
           sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config             libgtk-3-dev libwayland-dev libxkbcommon-dev libdbus-1-dev
-      - name: Verify native lightweight world inspection
+      - name: Verify native inspection, session lifecycle and cancellation
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: cargo test --locked -p worldport-native --lib info::tests
+        run: cargo test --locked -p worldport-native --lib --tests --no-fail-fast
       - name: Build native component
         shell: pwsh
         env:

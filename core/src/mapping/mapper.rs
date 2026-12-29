@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use crate::mapping::schema::{BlockCatalog, PropertyKind};
 
 mod legacy;
+mod coral;
 
 /// Result of mapping one block state.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +104,10 @@ impl BlockMapper {
         properties: &BTreeMap<String, String>,
     ) -> Option<MappedState> {
         let short = short_name(name);
+        if let Some(mapped) = coral::je_to_be(short, properties, &self.bedrock)
+            .or_else(|| legacy::flattened_to_be(short, &self.bedrock)) {
+            return Some(fit_to_schema(mapped, &self.bedrock));
+        }
         // A name both editions share is used as-is; an alias is only for names
         // that actually differ. Trying the alias first renamed blocks that had
         // already converged, such as 26.2's `iron_chain`, into a name the target
@@ -144,7 +149,22 @@ impl BlockMapper {
             } else {
                 same_name.or(alias)
             }
-        })?;
+        }).or_else(|| legacy::legacy_slab_to_be(short, properties, &self.bedrock))
+          .or_else(|| legacy::legacy_anvil_to_be(short, &self.bedrock))?;
+        if short=="piston_head" && !self.bedrock.contains(&mapped.name) {
+            let sticky=properties.get("type").is_some_and(|value|value=="sticky");
+            let candidates: &[&str]=if sticky {
+                &["stickyPistonArmCollision","stickypistonarmcollision","pistonArmCollision","pistonarmcollision"]
+            } else { &["pistonArmCollision","pistonarmcollision"] };
+            if let Some(name)=candidates.iter().find(|id|self.bedrock.contains(id)) {
+                mapped.name=namespaced(name);
+            }
+        }
+        let legacy_slab_schema = self.bedrock.block(&mapped.name).is_some_and(|schema|
+            schema.properties().keys().any(|key|key.starts_with("stone_slab_type")));
+        if !self.bedrock.contains(&mapped.name) || legacy_slab_schema {
+            if let Some(legacy) = legacy::legacy_slab_to_be(short, properties, &self.bedrock) { mapped = legacy; }
+        }
         translate_properties(
             &mut mapped,
             properties,
@@ -166,6 +186,9 @@ impl BlockMapper {
         properties: &BTreeMap<String, String>,
     ) -> Option<MappedState> {
         let short = short_name(name);
+        if let Some(mapped) = coral::be_to_je(short, properties, &self.java) {
+            return Some(fit_to_schema(mapped, &self.java));
+        }
         let mut mapped = be_special(short, properties)
             .or_else(|| self.java.contains(short).then(|| MappedState::new(namespaced(short))))
             .or_else(|| be_alias(short))?;
@@ -264,7 +287,8 @@ const JE_ALIASES: &[(&str, &str)] = &[
     ("red_nether_bricks", "red_nether_brick"),
     ("end_stone_bricks", "end_bricks"),
     ("end_stone_brick_stairs", "end_brick_stairs"),
-    ("cobblestone_stairs", "normal_stone_stairs"),
+    ("cobblestone_stairs", "stone_stairs"),
+    ("stone_stairs", "normal_stone_stairs"),
     // Bedrock calls the plain stone slab "normal_stone"; the stairs already had
     // this alias, the slab did not, so every stone slab became air.
     ("stone_slab", "normal_stone_slab"),
@@ -406,7 +430,7 @@ fn be_alias(short: &str) -> Option<MappedState> {
         "red_nether_brick" => return Some(MappedState::new("minecraft:red_nether_bricks")),
         "end_bricks" => return Some(MappedState::new("minecraft:end_stone_bricks")),
         "end_brick_stairs" => return Some(MappedState::new("minecraft:end_stone_brick_stairs")),
-        "normal_stone_stairs" => return Some(MappedState::new("minecraft:cobblestone_stairs")),
+        "normal_stone_stairs" => return Some(MappedState::new("minecraft:stone_stairs")),
         "normal_stone_slab" => return Some(MappedState::new("minecraft:stone_slab")),
         "cave_vines_head_with_berries" => {
             return Some(MappedState::new("minecraft:cave_vines").lossy());
@@ -601,18 +625,21 @@ fn je_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
     // Double slabs are dedicated Bedrock blocks.
     if short.ends_with("_slab") && get("type") == Some("double") {
         let base = short.strip_suffix("_slab")?;
+        let base = if base == "stone" { "normal_stone" } else { base };
         return Some(MappedState::new(namespaced(&format!("{base}_double_slab"))));
     }
 
-    // Pistons and end rods mirror the horizontal facing in Bedrock.
+    // Heads have separate normal/sticky identifiers in Bedrock. Moving
+    // pistons are completed by the chunk converter from their block entity.
     if matches!(short, "piston" | "sticky_piston" | "piston_head" | "moving_piston") {
         let target = match short {
+            "piston_head" if get("type")==Some("sticky") => "sticky_piston_arm_collision",
             "piston_head" => "piston_arm_collision",
             "moving_piston" => "moving_block",
             other => other,
         };
         let mut mapped = MappedState::new(namespaced(target));
-        if let Some(direction) = get("facing").and_then(flipped_facing_to_number) {
+        if let Some(direction) = get("facing").and_then(if short=="piston_head" {head_facing_to_number} else {flipped_facing_to_number}) {
             mapped = mapped.with("facing_direction", direction);
         }
         return Some(mapped.lossy());
@@ -754,7 +781,7 @@ fn je_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
     // Beds: Bedrock has one `bed` block; the dye colour lives in block-entity data.
     if short.ends_with("_bed") {
         let mut mapped = MappedState::new("minecraft:bed");
-        if let Some(direction) = get("facing").and_then(cardinal_direction_number) {
+        if let Some(direction) = get("facing").and_then(cardinal_legacy_to_number) {
             mapped = mapped.with("direction", direction);
         }
         mapped = mapped.with("head_piece_bit", bit(get("part") == Some("head")));
@@ -780,7 +807,8 @@ fn je_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
     // Stairs: `weirdo_direction` is the side the full block sits on, exactly like
     // Java's `facing`; Bedrock has no shape state.
     if short.ends_with("_stairs") {
-        let mut mapped = MappedState::new(namespaced(short));
+        let target = match short { "cobblestone_stairs" => "stone_stairs", "stone_stairs" => "normal_stone_stairs", "end_stone_brick_stairs" => "end_brick_stairs", "prismarine_brick_stairs" => "prismarine_bricks_stairs", _ => short };
+        let mut mapped = MappedState::new(namespaced(target));
         if let Some(direction) = get("facing").and_then(weirdo_direction_number) {
             mapped = mapped.with("weirdo_direction", direction);
         }
@@ -1014,6 +1042,7 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
 
     // Bedrock keeps double slabs as their own blocks.
     if let Some(base) = short.strip_suffix("_double_slab") {
+        let base = if base == "normal_stone" { "stone" } else { base };
         let mut mapped = MappedState::new(namespaced(&format!("{base}_slab")));
         mapped = mapped.with("type", "double");
         return Some(mapped);
@@ -1021,27 +1050,41 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
 
     // Stairs: corner state (1.26.50+) and weirdo_direction.
     if short.ends_with("_stairs") {
-        let mut mapped = MappedState::new(namespaced(short));
+        let target = match short { "stone_stairs" => "cobblestone_stairs", "normal_stone_stairs" => "stone_stairs", "end_brick_stairs" => "end_stone_brick_stairs", "prismarine_bricks_stairs" => "prismarine_brick_stairs", _ => short };
+        let mut mapped = MappedState::new(namespaced(target));
         if let Some(facing) = get("weirdo_direction").and_then(weirdo_direction_from_number) {
             mapped = mapped.with("facing", facing);
         }
         mapped = mapped.with(
             "half",
-            if get("upside_down_bit") == Some("1") { "top" } else { "bottom" },
+            if matches!(get("upside_down_bit"), Some("1" | "true")) { "top" } else { "bottom" },
         );
         mapped = mapped.with("shape", shape_from_corner(get("minecraft:corner").unwrap_or("none")));
-        mapped = mapped.with("waterlogged", bool_str(get("waterlogged") == Some("1")));
+        mapped = mapped.with("waterlogged", bool_str(matches!(get("waterlogged"), Some("1" | "true"))));
         return Some(mapped.lossy());
     }
 
-    // Pistons and end rods mirror the horizontal facing on the Bedrock side.
-    if matches!(short, "piston" | "sticky_piston" | "piston_arm_collision" | "moving_block") {
-        let mut mapped = MappedState::new(namespaced(short));
-        if let Some(facing) = get("facing_direction").and_then(flipped_facing_from_number) {
-            mapped = mapped.with("facing", facing);
+    // A piston base has its extended state in PistonArm, while the normal
+    // and sticky collision blocks are the two kinds of Java piston head.
+    if matches!(short, "piston" | "sticky_piston") {
+        let mut mapped=MappedState::new(namespaced(short)).with("extended","false");
+        if let Some(facing)=get("facing_direction").and_then(flipped_facing_from_number) {
+            mapped=mapped.with("facing",facing);
         }
-        mapped = mapped.with("extended", "false");
         return Some(mapped.lossy());
+    }
+    if matches!(short, "piston_arm_collision" | "pistonArmCollision" | "pistonarmcollision"
+        | "sticky_piston_arm_collision" | "stickyPistonArmCollision" | "stickypistonarmcollision") {
+        let mut mapped=MappedState::new("minecraft:piston_head")
+            .with("type",if short.to_ascii_lowercase().starts_with("sticky") {"sticky"} else {"normal"})
+            .with("short","false");
+        if let Some(facing)=get("facing_direction").and_then(head_facing_from_number) {
+            mapped=mapped.with("facing",facing);
+        }
+        return Some(mapped);
+    }
+    if matches!(short,"moving_block"|"movingBlock"|"movingblock") {
+        return Some(MappedState::new("minecraft:moving_piston").with("type","normal").with("facing","north").lossy());
     }
     if short == "end_rod" {
         let mut mapped = MappedState::new("minecraft:end_rod");
@@ -1061,7 +1104,7 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             Some(_) => "down",
         };
         mapped = mapped.with("facing", facing);
-        mapped = mapped.with("enabled", bool_str(get("toggle_bit") != Some("1")));
+        mapped = mapped.with("enabled", bool_str(!matches!(get("toggle_bit"), Some("1" | "true"))));
         return Some(mapped.lossy());
     }
     if short == "fire" || short == "soul_fire" {
@@ -1166,7 +1209,7 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             mapped = mapped.with("facing", facing);
             mapped = mapped.with(
                 "mode",
-                if get("output_subtract_bit") == Some("1") {
+                if matches!(get("output_subtract_bit"), Some("1" | "true")) {
                     "subtract"
                 } else {
                     "compare"
@@ -1260,7 +1303,7 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             );
             mapped = mapped.with(
                 "half",
-                if get("big_dripleaf_head") == Some("1") { "lower" } else { "upper" },
+                if matches!(get("big_dripleaf_head"), Some("1" | "true")) { "lower" } else { "upper" },
             );
             if let Some(facing) = get("minecraft:cardinal_direction") {
                 mapped = mapped.with("facing", facing);
@@ -1274,7 +1317,7 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             }
             mapped = mapped.with(
                 "half",
-                if get("upper_block_bit") == Some("1") { "upper" } else { "lower" },
+                if matches!(get("upper_block_bit"), Some("1" | "true")) { "upper" } else { "lower" },
             );
             Some(mapped)
         }
@@ -1285,14 +1328,21 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
         "noteblock" => {
             let mut mapped = MappedState::new("minecraft:note_block");
             mapped = mapped.with("note", get("note").unwrap_or("0"));
-            mapped = mapped.with("powered", bool_str(get("powered_bit") == Some("1")));
+            mapped = mapped.with("powered", bool_str(matches!(get("powered_bit"), Some("1" | "true"))));
             mapped = mapped.with("instrument", "harp");
             Some(mapped.lossy())
         }
-        "bed" => Some(MappedState::new(namespaced(&format!(
-            "{}_bed",
-            get("color").unwrap_or("red")
-        )))),
+        "chest" | "trapped_chest" => Some(MappedState::new(namespaced(short)).with("type", "single")),
+        "bed" => {
+            let color = get("color").filter(|color| COLORS.contains(color)).unwrap_or("red");
+            let mut mapped = MappedState::new(namespaced(&format!("{color}_bed")));
+            if let Some(facing) = get("minecraft:cardinal_direction").or_else(|| get("direction").and_then(cardinal_legacy_from_number)) {
+                mapped = mapped.with("facing", facing);
+            }
+            mapped = mapped.with("part", if matches!(get("head_piece_bit"), Some("1" | "true")) { "head" } else { "foot" });
+            mapped = mapped.with("occupied", bool_str(matches!(get("occupied_bit"), Some("1" | "true"))));
+            Some(mapped)
+        }
         "standing_banner" => Some(MappedState::new(namespaced(&format!(
             "{}_banner",
             get("color").unwrap_or("white")
@@ -1337,13 +1387,13 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             }
             mapped = mapped.with(
                 "half",
-                if get("upper_block_bit") == Some("1") { "upper" } else { "lower" },
+                if matches!(get("upper_block_bit"), Some("1" | "true")) { "upper" } else { "lower" },
             );
             mapped = mapped.with(
                 "hinge",
-                if get("door_hinge_bit") == Some("1") { "right" } else { "left" },
+                if matches!(get("door_hinge_bit"), Some("1" | "true")) { "right" } else { "left" },
             );
-            mapped = mapped.with("open", bool_str(get("open_bit") == Some("1")));
+            mapped = mapped.with("open", bool_str(matches!(get("open_bit"), Some("1" | "true"))));
             mapped = mapped.with("powered", "false");
             Some(mapped.lossy())
         }
@@ -1360,9 +1410,9 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             }
             mapped = mapped.with(
                 "half",
-                if get("upside_down_bit") == Some("1") { "top" } else { "bottom" },
+                if matches!(get("upside_down_bit"), Some("1" | "true")) { "top" } else { "bottom" },
             );
-            mapped = mapped.with("open", bool_str(get("open_bit") == Some("1")));
+            mapped = mapped.with("open", bool_str(matches!(get("open_bit"), Some("1" | "true"))));
             mapped = mapped.with("powered", "false");
             Some(mapped.lossy())
         }
@@ -1379,8 +1429,8 @@ fn be_special(short: &str, properties: &BTreeMap<String, String>) -> Option<Mapp
             if let Some(facing) = facing {
                 mapped = mapped.with("facing", facing);
             }
-            mapped = mapped.with("in_wall", bool_str(get("in_wall_bit") == Some("1")));
-            mapped = mapped.with("open", bool_str(get("open_bit") == Some("1")));
+            mapped = mapped.with("in_wall", bool_str(matches!(get("in_wall_bit"), Some("1" | "true"))));
+            mapped = mapped.with("open", bool_str(matches!(get("open_bit"), Some("1" | "true"))));
             mapped = mapped.with("powered", "false");
             Some(mapped.lossy())
         }
@@ -1421,7 +1471,7 @@ fn button_to_java(
     mapped.properties.insert("facing".to_string(), facing.to_string());
     mapped
         .properties
-        .insert("powered".to_string(), bool_str(pressed == Some("1")).to_string());
+        .insert("powered".to_string(), bool_str(matches!(pressed, Some("1" | "true"))).to_string());
 }
 
 /// Copies properties across, renaming each to whatever the target declares.
@@ -1443,11 +1493,28 @@ fn translate_properties(
 
     for (source_key, value) in source {
         let key = short_property(source_key);
-        if double_slab && key == "type" {
+        if (double_slab || mapped.name.contains(":double_stone")) && key == "type" {
             continue;
         }
-        match translate_one(key, value, direction, &has) {
-            Translation::Property(target_key, translated) => {
+        // Explicit families only: don't replace the direction convention for
+        // unrelated blocks whose field happens to be named "direction".
+        let named_cardinal = uses_legacy_cardinal_direction(&mapped.name);
+        let translated = match (direction,key) {
+            (Direction::BedrockToJava,"direction") if named_cardinal && has("facing") =>
+                cardinal_legacy_from_number(value).map(|facing|Translation::Property("facing".to_string(),facing.to_string())),
+            (Direction::JavaToBedrock,"facing") if named_cardinal && has("direction")
+                && !has("minecraft:cardinal_direction") && !has("cardinal_direction")
+                && !has("minecraft:facing_direction") && !has("facing_direction") =>
+                cardinal_legacy_to_number(value).map(|n|Translation::Property("direction".to_string(),n.to_string())),
+            _ => None,
+        };
+        match translated.unwrap_or_else(||translate_one(key, value, direction, &has)) {
+            Translation::Property(target_key, mut translated) => {
+                if direction == Direction::BedrockToJava
+                    && target.block(&mapped.name).and_then(|schema|schema.property(&target_key))
+                        .is_some_and(|property| property.kind()==PropertyKind::Bool) {
+                    translated=number_to_bool(&translated);
+                }
                 // A special rule already produced this target property.
                 if !mapped.properties.contains_key(&target_key) {
                     mapped.properties.insert(target_key, translated);
@@ -1640,13 +1707,13 @@ fn translate_one(key: &str, value: &str, direction: Direction, has: &dyn Fn(&str
                 |target| prop(target, value.to_string()),
             ),
             "upside_down_bit" => pick(&["half"]).map_or(Translation::Dropped, |target| {
-                prop(target, if value == "1" { "top".to_string() } else { "bottom".to_string() })
+                prop(target, if matches!(value, "1" | "true") { "top".to_string() } else { "bottom".to_string() })
             }),
             "top_slot_bit" => pick(&["type"]).map_or(Translation::Dropped, |target| {
-                prop(target, if value == "1" { "top".to_string() } else { "bottom".to_string() })
+                prop(target, if matches!(value, "1" | "true") { "top".to_string() } else { "bottom".to_string() })
             }),
             "upper_block_bit" => pick(&["half"]).map_or(Translation::Dropped, |target| {
-                prop(target, if value == "1" { "upper".to_string() } else { "lower".to_string() })
+                prop(target, if matches!(value, "1" | "true") { "upper".to_string() } else { "lower".to_string() })
             }),
             "ground_sign_direction" => pick(&["rotation"])
                 .map_or(Translation::Dropped, |target| prop(target, value.to_string())),
@@ -1712,11 +1779,8 @@ fn translate_one(key: &str, value: &str, direction: Direction, has: &dyn Fn(&str
                 .map_or(Translation::Dropped, |target| prop(target, value.to_string())),
             "block_light_level" => pick(&["level"])
                 .map_or(Translation::Dropped, |target| prop(target, value.to_string())),
-            // Java spells booleans `true`/`false`; Bedrock says `0`/`1`. Passing
-            // the digit through produced states no Java world can load.
-            _ if matches!(value, "0" | "1") && has(key) => {
-                Translation::Property(key.to_string(), number_to_bool(value))
-            }
+            // The target schema, not the numeric spelling, distinguishes a
+            // boolean from an integer property whose legitimate value is 0 or 1.
             _ => pick(&[key])
                 .map_or(Translation::Dropped, |target| prop(target, value.to_string())),
         },
@@ -1822,6 +1886,16 @@ fn flipped_facing_from_number(value: &str) -> Option<&'static str> {
     }
 }
 
+/// Bedrock head collision direction differs from the base vertically (see
+/// Minecraft Wiki Piston/Technical_components). Actual attached-base direction
+/// is also checked while deriving section positions.
+fn head_facing_to_number(facing:&str)->Option<&'static str> {
+    match facing { "up"=>Some("0"),"down"=>Some("1"),_=>flipped_facing_to_number(facing) }
+}
+fn head_facing_from_number(value:&str)->Option<&'static str> {
+    match value { "0"=>Some("up"),"1"=>Some("down"),_=>flipped_facing_from_number(value) }
+}
+
 /// Doors rotate `cardinal_direction` one quarter-turn from Java's `facing`
 /// (Chunker `CARDINAL_DIRECTION_DOOR`): Java north is Bedrock east.
 fn door_cardinal_to_string(facing: &str) -> Option<&'static str> {
@@ -1867,6 +1941,16 @@ fn door_direction_from_number(value: &str) -> Option<&'static str> {
 
 /// Legacy `direction` (0..3) used by repeaters, comparators, fence gates and
 /// end portal frames: 0=south 1=west 2=north 3=east.
+/// Verified legacy cardinal-direction families, distinguished from bells,
+/// decorated pots, trapdoors and doors which have other conventions.
+/// Microsoft blockstateslist + matching Chunker StateGroups, with individual
+/// Minecraft Wiki block-state tables for loom and grindstone as cross-checks.
+fn uses_legacy_cardinal_direction(name: &str) -> bool {
+    matches!(short_name(name), "loom" | "grindstone" | "campfire" | "soul_campfire"
+        | "lectern" | "carved_pumpkin" | "lit_pumpkin" | "jack_o_lantern"
+        | "tripwire_hook" | "trip_wire_hook" | "anvil" | "chipped_anvil" | "damaged_anvil")
+}
+
 fn cardinal_legacy_to_number(facing: &str) -> Option<&'static str> {
     match facing {
         "south" => Some("0"),
@@ -2182,6 +2266,90 @@ mod tests {
     }
 
     #[test]
+    fn legacy_stone_slab_families_preserve_material_and_half() {
+        let m = mapper();
+        for (family, key, variant, expected) in [
+            ("", "stone_slab_type", "wood", "petrified_oak_slab"),
+            ("2", "stone_slab_type_2", "prismarine_dark", "dark_prismarine_slab"),
+            ("3", "stone_slab_type_3", "polished_diorite", "polished_diorite_slab"),
+            ("4", "stone_slab_type_4", "smooth_quartz", "smooth_quartz_slab"),
+        ] {
+            for base in ["stone_slab", "stone_block_slab"] {
+                for (prefix, bit, expected_type) in [("", "true", "top"), ("", "false", "bottom"), ("double_", "true", "double")] {
+                    let mapped = m.be_to_je(&format!("minecraft:{prefix}{base}{family}"), &props(&[(key, variant), ("top_slot_bit",bit)])).unwrap();
+                    assert_eq!(mapped.name, format!("minecraft:{expected}"));
+                    assert_eq!(mapped.properties["type"], expected_type);
+                }
+            }
+        }
+        for (name, expected) in [("normal_stone_double_slab", "stone_slab"), ("normal_stone_slab","stone_slab")] {
+            assert_eq!(m.be_to_je(&format!("minecraft:{name}"), &props(&[("minecraft:vertical_half","top")])).unwrap().name, format!("minecraft:{expected}"));
+        }
+    }
+
+    #[test]
+    fn named_legacy_cardinal_families_follow_documented_orientation() {
+        let java=JavaCatalog::bundled("26.2").unwrap().to_catalog();
+        let bedrock=crate::mapping::schema::bedrock_catalog_for("1.19.11.01").unwrap();
+        let legacy=BlockMapper::new(java.clone(),bedrock);
+        for (be,je) in [("loom","loom"),("grindstone","grindstone"),("campfire","campfire"),
+            ("soul_campfire","soul_campfire"),("lectern","lectern"),("carved_pumpkin","carved_pumpkin"),
+            ("lit_pumpkin","jack_o_lantern"),("tripwire_hook","tripwire_hook"),("anvil","anvil")] {
+            for (num,facing) in [("0","south"),("1","west"),("2","north"),("3","east")] {
+                let mapped=legacy.be_to_je(&format!("minecraft:{be}"),&props(&[("direction",num)])).unwrap();
+                assert_eq!(mapped.name,format!("minecraft:{je}"));
+                assert_eq!(mapped.properties["facing"],facing,"{be}/{num}");
+                let back=legacy.je_to_be(&mapped.name,&mapped.properties).unwrap();
+                assert_eq!(back.properties["direction"],num,"{be}/{facing}");
+            }
+        }
+        let modern=BlockMapper::new(java,crate::mapping::schema::bedrock_catalog_for("1.26.40.0").unwrap());
+        let cube=modern.je_to_be("minecraft:carved_pumpkin",&props(&[("facing","west")])).unwrap();
+        assert_eq!(cube.properties["minecraft:cardinal_direction"],"west");
+        assert_eq!(modern.be_to_je(&cube.name,&cube.properties).unwrap().properties["facing"],"west");
+    }
+
+    #[test]
+    fn old_bedrock_targets_receive_actual_legacy_slab_states() {
+        let java=JavaCatalog::bundled("26.2").unwrap().to_catalog();
+        let bedrock=crate::mapping::schema::bedrock_catalog_for("1.19.11.01").unwrap();
+        let m=BlockMapper::new(java,bedrock);
+        for (material,family,value) in [("stone_slab","4","stone"),("dark_prismarine_slab","2","prismarine_dark"),("polished_diorite_slab","3","polished_diorite")] {
+            for (half,id_prefix) in [("top",""),("double","double_")] {
+                let be=m.je_to_be(&format!("minecraft:{material}"),&props(&[("type",half)])).unwrap();
+                assert_eq!(be.name,format!("minecraft:{id_prefix}stone_block_slab{family}"));
+                assert_eq!(be.properties[&format!("stone_slab_type_{family}")],value);
+                let back=m.be_to_je(&be.name,&be.properties).unwrap();
+                assert_eq!(back.name,format!("minecraft:{material}"));
+                assert_eq!(back.properties["type"],half);
+            }
+        }
+    }
+
+    #[test]
+    fn actual_byte_bits_and_legacy_bed_direction_are_preserved() {
+        let m = mapper();
+        for (num, facing) in [("0","south"),("1","west"),("2","north"),("3","east")] {
+            for (bit, part) in [("0","foot"),("false","foot"),("1","head"),("true","head")] {
+                let bed=m.be_to_je("minecraft:bed",&props(&[("direction",num),("head_piece_bit",bit),("occupied_bit","true")])).unwrap();
+                assert_eq!(bed.properties["facing"],facing);
+                assert_eq!(bed.properties["part"],part);
+                assert_eq!(bed.properties["occupied"],"true");
+                let back=m.je_to_be(&bed.name,&bed.properties).unwrap();
+                assert_eq!(back.properties["direction"],num);
+                assert_eq!(back.properties["head_piece_bit"],if part=="head" {"1"} else {"0"});
+            }
+        }
+        let stairs=m.be_to_je("minecraft:normal_stone_stairs",&props(&[("weirdo_direction","1"),("upside_down_bit","true"),("waterlogged","true")])).unwrap();
+        assert_eq!(stairs.name,"minecraft:stone_stairs");
+        assert_eq!(stairs.properties["half"],"top");
+        assert_eq!(stairs.properties["waterlogged"],"true");
+        assert_eq!(stairs.properties["facing"],"west");
+        let cobble=m.be_to_je("minecraft:stone_stairs",&props(&[("weirdo_direction","0")])).unwrap();
+        assert_eq!(cobble.name,"minecraft:cobblestone_stairs");
+    }
+
+    #[test]
     fn stone_maps_by_name() {
         let mapped = mapper()
             .je_to_be("minecraft:stone", &props(&[]))
@@ -2247,7 +2415,7 @@ mod tests {
         assert!(mapped.lossy);
         assert_eq!(
             mapped.properties.get("direction").map(String::as_str),
-            Some("0")
+            Some("2")
         );
         assert_eq!(
             mapped.properties.get("head_piece_bit").map(String::as_str),

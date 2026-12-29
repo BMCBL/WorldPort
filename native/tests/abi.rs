@@ -19,6 +19,30 @@ unsafe extern "C" fn wake(_context: *mut c_void) {
 }
 
 fn api() -> &'static NativeModuleApi {
+    #[cfg(windows)]
+    if let Some(path)=std::env::var_os("WORLDPORT_ABI_TEST_DLL") {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::OnceLock;
+        #[link(name="kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(path:*const u16)->*mut c_void;
+            fn GetProcAddress(module:*mut c_void,name:*const u8)->*mut c_void;
+        }
+        // This isolated test process intentionally retains the module for its
+        // whole lifetime. The installed BMCBL plugin is never touched.
+        static ENTRY:OnceLock<usize>=OnceLock::new();
+        let ptr=*ENTRY.get_or_init(||{
+            let path=std::fs::canonicalize(path).expect("candidate DLL exists");
+            let wide:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+            let module=unsafe{LoadLibraryW(wide.as_ptr())};
+            assert!(!module.is_null(),"LoadLibraryW failed: {}",std::io::Error::last_os_error());
+            let proc=unsafe{GetProcAddress(module,b"bmcbl_native_entry\0".as_ptr())};
+            assert!(!proc.is_null());
+            let entry=unsafe{std::mem::transmute::<*mut c_void,extern "C" fn()->*const abi::AbiHeader>(proc)};
+            entry() as usize
+        });
+        return unsafe{&*(ptr as *const NativeModuleApi)};
+    }
     let header = worldport_native::ffi::bmcbl_native_entry();
     // The entry point returns the header at the start of the static table.
     unsafe { &*(header.cast::<NativeModuleApi>()) }
@@ -129,6 +153,7 @@ fn request(source: &Path, target: &Path, edition: Edition) -> ConversionRequest 
         jobs: 0,
         compression_level: 6,
         overwrite: false,
+        settings: Default::default(),
     }
 }
 
@@ -274,4 +299,66 @@ fn vanilla_headless_conversion() {
     let Event::Finished { report } = finished else { panic!("{finished:?}") };
     assert!(report.chunks > 0 && report.blocks > 0, "{report:?}");
     println!("Native {edition}: {} chunks, {} blocks.", report.chunks, report.blocks);
+}
+
+
+// A separate, opt-in test: singleton process-wide ABI means it must not run
+// concurrently with the ordinary fixture above.
+#[test]
+#[ignore="Set WORLDPORT_ABI_BENCH_SOURCE to the large entirely synthetic cancellation fixture"]
+fn actual_dll_busy_cancel_cleanup_and_restart() {
+    let source=PathBuf::from(std::env::var_os("WORLDPORT_ABI_BENCH_SOURCE").expect("synthetic source"));
+    let root=temp_dir("actual-abi");std::fs::create_dir(&root).unwrap();
+    let destination=root.join("conversion");
+    let instance=Instance::create();
+    let mut req=request(&source,&destination,Edition::Java);req.jobs=2;req.target_version=Some("26.4".into());
+    req.features.block_entities=false;req.features.entities=false;req.features.players=false;
+    req.features.maps=false;req.features.ticks=false;req.features.chunk_metadata=false;req.features.village_interests=false;
+    let cmd=Command::Start{request:req};
+    instance.submit(10,&cmd);
+    let encoded=encode_command(&cmd).unwrap();
+    let submit=api().submit_command.unwrap();
+    assert_eq!(unsafe{submit(instance.id,11,encoded.as_ptr(),encoded.len() as u32)},abi::BUSY);
+    instance.cancel(11); // wrong request: must not cancel the active one.
+    let stage=instance.wait_for(|e|matches!(e,Event::Stage{stage,done,..} if stage=="terrain" && *done>0));
+    assert!(matches!(stage,Event::Stage{..}));
+    let started=Instant::now();instance.cancel(10);
+    let terminal=instance.wait_for(|e|matches!(e,Event::Cancelled|Event::Finished{..}|Event::Failed{..}));
+    assert!(matches!(terminal,Event::Cancelled),"{terminal:?}");
+    assert!(!destination.exists(),"partial destination published");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(),0);
+    println!("actual ABI cancellation after terrain began: {:?}; wake calls {}",started.elapsed(),WAKES.load(Ordering::Relaxed));
+    // A second run immediately after cancellation proves the busy slot is
+    // released; destroying mid-run joins the outstanding worker.
+    instance.submit(12,&cmd);
+    instance.wait_for(|e|matches!(e,Event::Stage{stage,done,..} if stage=="terrain" && *done>0));
+    let started=Instant::now();drop(instance);
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(),0);
+    println!("actual ABI destroy after terrain began: {:?}",started.elapsed());
+    let instance=Instance::create();drop(instance);
+    std::fs::remove_dir(&root).unwrap();
+}
+
+
+#[test]
+#[ignore="Explicit synthetic fixture, target and DLL are required for the native benchmark"]
+fn actual_dll_benchmark() {
+    let source=PathBuf::from(std::env::var_os("WORLDPORT_ABI_BENCH_SOURCE").unwrap());
+    let target=PathBuf::from(std::env::var_os("WORLDPORT_ABI_BENCH_TARGET").unwrap());
+    assert!(!target.exists());
+    let instance=Instance::create();
+    let mut req=request(&source,&target,Edition::Java);
+    req.jobs=4;
+    req.target_version=Some("1.21.8".into());
+    req.features.block_entities=false;req.features.entities=false;req.features.players=false;
+    req.features.maps=false;req.features.ticks=false;req.features.chunk_metadata=false;req.features.village_interests=false;
+    WAKES.store(0,Ordering::Relaxed);
+    let start=Instant::now();
+    instance.submit(9,&Command::Start{request:req});
+    let event=instance.wait_for(|event|matches!(event,Event::Finished{..}|Event::Failed{..}|Event::Cancelled));
+    let Event::Finished{report}=event else{panic!("{event:?}")};
+    assert_eq!(report.chunks,16641);
+    println!("WP_ABI_BENCH {}",serde_json::json!({"elapsed_ms":start.elapsed().as_millis(),
+        "chunks":report.chunks,"blocks":report.blocks,"wake_calls":WAKES.load(Ordering::Relaxed)}));
 }

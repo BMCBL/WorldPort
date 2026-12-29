@@ -94,10 +94,41 @@ pub fn item_to_bedrock(java: &str) -> String {
 #[must_use]
 pub fn item_to_java(bedrock: &str) -> String {
     let full = namespaced(bedrock);
-    ITEM_ALIASES
-        .iter()
-        .find(|(_, target)| *target == full)
-        .map_or(full, |(source, _)| (*source).to_string())
+    // The inverse of a many-to-one fallback is not an inverse mapping:
+    // normal dyes, arrows, books and minecarts must stay their own item.
+    let renamed = match full.as_str() {
+        "minecraft:rose_red" => "minecraft:red_dye",
+        "minecraft:dandelion_yellow" => "minecraft:yellow_dye",
+        "minecraft:cactus_green" => "minecraft:green_dye",
+        "minecraft:netherbrick" => "minecraft:nether_brick",
+        "minecraft:glow_frame" => "minecraft:glow_item_frame",
+        "minecraft:frame" => "minecraft:item_frame",
+        "minecraft:zombie_pigman_spawn_egg" => "minecraft:zombified_piglin_spawn_egg",
+        "minecraft:undyed_shulker_box" => "minecraft:shulker_box",
+        "minecraft:stonebrick" => "minecraft:stone_bricks",
+        "minecraft:grass" => "minecraft:grass_block",
+        "minecraft:snow_layer" => "minecraft:snow",
+        "minecraft:yellow_flower" => "minecraft:dandelion",
+        "minecraft:hardened_clay" => "minecraft:terracotta",
+        "minecraft:waterlily" => "minecraft:lily_pad",
+        "minecraft:quartz_ore" => "minecraft:nether_quartz_ore",
+        "minecraft:end_bricks" => "minecraft:end_stone_bricks",
+        "minecraft:magma" => "minecraft:magma_block",
+        "minecraft:slime" => "minecraft:slime_ball",
+        "minecraft:melon_block" => "minecraft:melon",
+        "minecraft:end_brick_stairs" => "minecraft:end_stone_brick_stairs",
+        "minecraft:golden_rail" => "minecraft:powered_rail",
+        "minecraft:empty_map" => "minecraft:map",
+        "minecraft:noteblock" => "minecraft:note_block",
+        "minecraft:scute" => "minecraft:turtle_scute",
+        "minecraft:fence_gate" => "minecraft:oak_fence_gate",
+        "minecraft:trapdoor" => "minecraft:oak_trapdoor",
+        "minecraft:wooden_pressure_plate" => "minecraft:oak_pressure_plate",
+        "minecraft:stonecutter_block" => "minecraft:stonecutter",
+        _ => return full,
+    };
+    renamed.to_string()
+
 }
 
 fn namespaced(id: &str) -> String {
@@ -147,7 +178,7 @@ pub fn write_java_item(stack: &ItemStack, data_version: i32) -> NbtTag {
     item.insert("id".to_string(), tag_string(item_to_java(&stack.id)));
     if data_version >= COMPONENTS_DATA_VERSION {
         item.insert("count".to_string(), NbtTag::Int(stack.count.max(1)));
-        let components = write_components(stack);
+        let components = write_components(stack, data_version);
         if !matches!(&components, NbtTag::Compound(entries) if entries.is_empty()) {
             item.insert("components".to_string(), components);
         }
@@ -207,23 +238,59 @@ fn write_legacy_tag(stack: &ItemStack) -> NbtTag {
     NbtTag::Compound(payload)
 }
 
+/// Flatten selected legacy Bedrock item families. A variant is not durability.
+fn legacy_bedrock_item(name: &str, damage: i64) -> Option<String> {
+    let index = usize::try_from(damage).ok()?;
+    let woods = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak"];
+    let colors = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"];
+    let suffix = match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "leaves" => return Some(format!("minecraft:{}_leaves", woods.get(index & 3)?)),
+        "leaves2" => return Some(format!("minecraft:{}_leaves", woods.get((index & 1) + 4)?)),
+        "sapling" => return Some(format!("minecraft:{}_sapling", woods.get(index & 7)?)),
+        "planks" => return Some(format!("minecraft:{}_planks", woods.get(index)?)),
+        "wooden_slab" => return Some(format!("minecraft:{}_slab", woods.get(index & 7)?)),
+        "red_flower" => return Some(namespaced(*["poppy","blue_orchid","allium","azure_bluet","red_tulip","orange_tulip","white_tulip","pink_tulip","oxeye_daisy","cornflower","lily_of_the_valley"].get(index)?)),
+        "stone_block_slab" => return Some(namespaced(*["smooth_stone_slab","sandstone_slab","petrified_oak_slab","cobblestone_slab","brick_slab","stone_brick_slab","quartz_slab","nether_brick_slab"].get(index & 7)?)),
+        "stone_block_slab2" => return Some(namespaced(*["red_sandstone_slab","purpur_slab","prismarine_slab","prismarine_brick_slab","dark_prismarine_slab","mossy_cobblestone_slab","smooth_sandstone_slab","red_nether_brick_slab"].get(index & 7)?)),
+        "stone_block_slab3" => return Some(namespaced(*["end_stone_brick_slab","smooth_red_sandstone_slab","polished_andesite_slab","andesite_slab","diorite_slab","polished_diorite_slab","granite_slab","polished_granite_slab"].get(index & 7)?)),
+        "stone_block_slab4" => return Some(namespaced(*["mossy_stone_brick_slab","smooth_quartz_slab","stone_slab","cut_sandstone_slab","cut_red_sandstone_slab"].get(index & 7)?)),
+        "stonebrick" => return Some(namespaced(*["stone_bricks","mossy_stone_bricks","cracked_stone_bricks","chiseled_stone_bricks"].get(index)?)),
+        "tallgrass" => return Some(namespaced(*["dead_bush","short_grass","fern"].get(index)?)),
+        "double_plant" => return Some(namespaced(*["sunflower","lilac","tall_grass","large_fern","rose_bush","peony"].get(index)?)),
+        "wool" => "wool",
+        "carpet" => "carpet",
+        "stained_glass" => "stained_glass",
+        "stained_glass_pane" => "stained_glass_pane",
+        "stained_hardened_clay" => "terracotta",
+        "concrete" => "concrete",
+        "concrete_powder" | "concretePowder" => "concrete_powder",
+        "bed" => "bed",
+        "banner" => return Some(format!("minecraft:{}_banner", colors.get(15usize.checked_sub(index)?)?)),
+        _ => return None,
+    };
+    Some(format!("minecraft:{}_{suffix}", colors.get(index)?))
+}
+
 /// Reads a Bedrock item stack (`{Name, Count, Damage?, tag?}`).
 #[must_use]
 pub fn read_bedrock_item(tag: &NbtTag) -> Option<ItemStack> {
     let name = tag.get_str("Name")?;
-    if name == "minecraft:air" || !crate::mapping::is_vanilla(name) {
+    if name.is_empty() || name == "minecraft:air" || name == "air" || !crate::mapping::is_vanilla(name) {
         return None;
     }
     let count = tag.get_int("Count").unwrap_or(1);
+    if count <= 0 { return None; }
     let mut stack = ItemStack {
         id: name.to_string(),
         count: i32::try_from(count).unwrap_or(1),
         ..ItemStack::default()
     };
-    if let Some(damage) = tag.get_int("Damage")
-        && damage != 0
-    {
-        stack.damage = Some(i32::try_from(damage).unwrap_or(0));
+    let metadata = tag.get_int("Damage").unwrap_or(0);
+    if let Some(flattened) = legacy_bedrock_item(name, metadata) {
+        stack.id = flattened;
+    } else if metadata != 0 {
+        stack.damage = Some(i32::try_from(metadata).unwrap_or(0));
     }
     if let Some(payload) = tag.get("tag").and_then(NbtTag::as_compound) {
         if let Some(ench) = payload.get("ench") {
@@ -302,6 +369,12 @@ fn read_components(stack: &mut ItemStack, components: &IndexMap<String, NbtTag>)
                         id.to_string(),
                         i16::try_from(level).unwrap_or(1),
                     ));
+                }
+            }
+        } else if let Some(levels) = enchantments.as_compound() {
+            for (id, level) in levels {
+                if let Some(level) = level.as_i64_value().and_then(|n| i16::try_from(n).ok()) {
+                    stack.enchantments.push((id.clone(), level));
                 }
             }
         }
@@ -403,7 +476,7 @@ fn read_legacy_tag(stack: &mut ItemStack, payload: &IndexMap<String, NbtTag>) {
     }
 }
 
-fn write_components(stack: &ItemStack) -> NbtTag {
+fn write_components(stack: &ItemStack, data_version: i32) -> NbtTag {
     let mut components = IndexMap::new();
     if !stack.enchantments.is_empty() {
         let mut levels = IndexMap::new();
@@ -412,7 +485,7 @@ fn write_components(stack: &ItemStack) -> NbtTag {
         }
         components.insert(
             "minecraft:enchantments".to_string(),
-            compound([("levels", NbtTag::Compound(levels))]),
+            if data_version >= 4318 { NbtTag::Compound(levels) } else { compound([("levels", NbtTag::Compound(levels))]) },
         );
     }
     if let Some(damage) = stack.damage
@@ -457,7 +530,7 @@ fn write_components(stack: &ItemStack) -> NbtTag {
     if let Some(name) = &stack.custom_name {
         components.insert(
             "minecraft:custom_name".to_string(),
-            tag_string(json_text(name)),
+            tag_string(if data_version >= 4318 { name.clone() } else { json_text(name) }),
         );
     }
     if !stack.lore.is_empty() {
@@ -467,7 +540,7 @@ fn write_components(stack: &ItemStack) -> NbtTag {
                 stack
                     .lore
                     .iter()
-                    .map(|line| tag_string(json_text(line)))
+                    .map(|line| tag_string(if data_version >= 4318 { line.clone() } else { json_text(line) }))
                     .collect(),
             ),
         );
@@ -679,10 +752,23 @@ mod tests {
     #[test]
     fn aliases_cover_renamed_items() {
         assert_eq!(item_to_bedrock("minecraft:pottery_shard_skull"), "minecraft:skull_pottery_sherd");
-        assert_eq!(item_to_java("minecraft:skull_pottery_sherd"), "minecraft:pottery_shard_skull");
+        assert_eq!(item_to_java("minecraft:skull_pottery_sherd"), "minecraft:skull_pottery_sherd");
         assert_eq!(item_to_bedrock("minecraft:apple"), "minecraft:apple");
     }
 
+    #[test]
+    fn bedrock_metadata_is_flattened_without_inventing_durability() {
+        for (name, value, expected) in [("red_flower", 4, "red_tulip"), ("leaves", 1, "spruce_leaves"),
+            ("sapling", 5, "dark_oak_sapling"), ("stone_block_slab4", 2, "stone_slab"),
+            ("red_dye", 0, "red_dye"), ("arrow", 0, "arrow")] {
+            let input = compound([("Name", tag_string(format!("minecraft:{name}"))),
+                ("Damage", NbtTag::Short(value)), ("Count", NbtTag::Byte(1))]);
+            let stack = read_bedrock_item(&input).unwrap();
+            let output = write_java_item(&stack, 5136);
+            assert_eq!(output.get_str("id"), Some(format!("minecraft:{expected}").as_str()));
+            assert!(output.get("components").is_none());
+        }
+    }
     #[test]
     fn plain_text_extracts_json_components() {
         assert_eq!(plain_text("\"Hello\""), "Hello");

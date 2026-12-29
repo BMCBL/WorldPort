@@ -25,6 +25,10 @@ pub use bmcbl_plugin_macros::{bmcbl_plugin, plugin_metadata};
 
 pub mod app;
 pub mod native;
+pub mod native_component_panel;
+pub use native_component_panel::{NativeComponentPanel, NativeComponentStatus};
+pub mod path_picker;
+pub use path_picker::{PathDialog, PathFilter, PathPicker, PathPickerMode};
 
 /// Reads from the installed plugin package.
 pub mod filesystem {
@@ -1153,6 +1157,24 @@ impl View {
             placeholder: placeholder.into(),
             action_id: action_id.into(),
             action_value: None,
+            style: ViewStyle { full_width: true, ..default_style() },
+        }))
+    }
+
+    /// A native path field. Selection emits the same Change action as typing;
+    /// dismissal preserves the value. Older hosts render the editable input.
+    #[must_use]
+    pub fn path_picker(
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        action_id: impl Into<String>,
+        picker: PathPicker,
+    ) -> Self {
+        Self::node(ViewNode::Input(InputNode {
+            value: value.into(),
+            placeholder: placeholder.into(),
+            action_id: action_id.into(),
+            action_value: picker.encode(),
             style: ViewStyle { full_width: true, ..default_style() },
         }))
     }

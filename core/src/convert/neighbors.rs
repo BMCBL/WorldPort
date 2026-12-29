@@ -102,6 +102,7 @@ const DIRECTIONS: [(isize, isize, &str); 4] = [
 struct Cell {
     class: Class,
     facing: Option<&'static str>,
+    half: Option<bool>, // true=top; false=bottom
 }
 
 /// Rewrites neighbour-dependent states in one section.
@@ -109,6 +110,11 @@ struct Cell {
 /// Returns the number of cells whose state changed, so the caller can tell
 /// whether the pass did anything at all.
 pub fn apply(grid: SectionGrid<'_>) -> usize {
+    apply_with_stairs(grid, false)
+}
+
+/// Old Bedrock palettes omit corner state; only those sections need inference.
+pub(crate) fn apply_with_stairs(grid: SectionGrid<'_>, derive_stairs: bool) -> usize {
     let SectionGrid { palette, indices } = grid;
     if palette.len() <= 1 {
         return 0;
@@ -123,15 +129,21 @@ pub fn apply(grid: SectionGrid<'_>) -> usize {
                     .get("Properties")
                     .and_then(|properties| properties.get_str("facing"))
                     .and_then(intern_facing),
+                half: entry
+                    .get("Properties")
+                    .and_then(|p| p.get_str("half"))
+                    .and_then(|half| match half {
+                        "top" => Some(true),
+                        "bottom" => Some(false),
+                        _ => None,
+                    }),
             }
         })
         .collect();
     // Nothing to do when the section holds none of the affected families.
     if !resolved.iter().any(|cell| {
-        matches!(
-            cell.class,
-            Class::Fence | Class::Pane | Class::Stairs | Class::Chest
-        )
+        matches!(cell.class, Class::Fence | Class::Pane)
+            || (derive_stairs && cell.class == Class::Stairs)
     }) {
         return 0;
     }
@@ -157,7 +169,7 @@ pub fn apply(grid: SectionGrid<'_>) -> usize {
                 let Some(cell) = resolved.get(index).copied() else {
                     continue;
                 };
-                let Some(derived) = derive(cell.class, x, z, y, &grid_view) else {
+                let Some(derived) = derive(cell.class, x, z, y, &grid_view, derive_stairs) else {
                     continue;
                 };
                 if derived.is_empty() {
@@ -173,7 +185,7 @@ pub fn apply(grid: SectionGrid<'_>) -> usize {
                 else {
                     continue;
                 };
-                let mut properties = match entry.remove("Properties") {
+                let mut properties = match entry.shift_remove("Properties") {
                     Some(NbtTag::Compound(properties)) => properties,
                     _ => IndexMap::new(),
                 };
@@ -214,18 +226,9 @@ impl Grid<'_> {
         self.resolved.get(index).copied()
     }
 
-    fn stair_facing(&self, x: isize, z: isize, y: usize) -> Option<&'static str> {
+    fn stair_facing(&self, x: isize, z: isize, y: usize, half: bool) -> Option<&'static str> {
         let cell = self.cell(x, z, y)?;
-        if cell.class == Class::Stairs {
-            cell.facing
-        } else {
-            None
-        }
-    }
-
-    fn chest_facing(&self, x: isize, z: isize, y: usize) -> Option<&'static str> {
-        let cell = self.cell(x, z, y)?;
-        if cell.class == Class::Chest {
+        if cell.class == Class::Stairs && cell.half == Some(half) {
             cell.facing
         } else {
             None
@@ -241,6 +244,7 @@ fn derive(
     z: usize,
     y: usize,
     grid: &Grid<'_>,
+    derive_stairs: bool,
 ) -> Option<BTreeMap<String, NbtTag>> {
     // `None` means the neighbour is outside this section: that side keeps the
     // state the plain mapping produced, so an interior block is still corrected
@@ -270,21 +274,17 @@ fn derive(
                 }
             }
         }
-        // Stairs are deliberately not derived yet. Bedrock's schema for
-        // 1.26.60 carries no corner state, so `shape` has to be computed, but
-        // against the real world this rule *increased* block mismatches by about
-        // 1,000, which means the mapping between Bedrock's `weirdo_direction` and
-        // Java's `facing` does not line up the way this rule assumes. Shipping a
-        // guess is worse than leaving `straight`, so it waits for a ground-truth
-        // fixture rather than a plausible-looking implementation.
-        Class::Stairs => return None,
-        Class::Chest => {
-            let facing = grid.chest_facing(x as isize, z as isize, y)?;
-            properties.insert(
-                "type".to_string(),
-                NbtTag::String(chest_type(facing, x, z, y, grid).to_string()),
-            );
+        Class::Stairs => {
+            if !derive_stairs {
+                return None;
+            }
+            let cell = grid.cell(x as isize, z as isize, y)?;
+            if let Some(shape) = stair_shape(cell.facing?, cell.half?, x, z, y, grid) {
+                properties.insert("shape".to_string(), NbtTag::String(shape.to_string()));
+            }
         }
+        // Chest topology comes from their pair coordinates in block entities.
+        Class::Chest => return None,
         // Walls keep their own connections: Bedrock stores them, so re-deriving
         // them from adjacency would overwrite `tall` with `low` and lose data.
         Class::Air | Class::Other | Class::FenceGate | Class::Wall => return None,
@@ -292,37 +292,43 @@ fn derive(
     Some(properties)
 }
 
-/// Java's `shape`, mirroring vanilla `StairsBlock.getStairsShape`.
-///
-/// Kept, and deliberately unused: see the `Class::Stairs` arm in [`derive`].
-///
-/// A stair looks one block further in the direction it ascends. A perpendicular
-/// stair there turns it into an outer corner; one on the opposite side turns it
-/// into an inner corner; and a stair already filling the diagonal suppresses the
-/// corner, because the two would overlap.
-#[allow(dead_code)]
+/// Java stair corner shape: check equal halves, perpendicular facing, and
+/// the side cell relative to the CURRENT stair (not a diagonal relative to
+/// the neighboring stair). This is the vanilla connection predicate.
 fn stair_shape(
     facing: &'static str,
+    half: bool,
     x: usize,
     z: usize,
     y: usize,
     grid: &Grid<'_>,
 ) -> Option<&'static str> {
-    let (fx, fz) = offset_of(facing);
-    let (bx, bz) = (x as isize + fx, z as isize + fz);
-    if let Some(behind) = grid.stair_facing(bx, bz, y) {
-        if axis_of(behind) != axis_of(facing) && can_take_shape(behind, bx, bz, y, grid) {
-            return Some(if behind == counter_clockwise(facing) {
+    let (x, z) = (x as isize, z as isize);
+    // A chunk edge cannot answer the predicate without its neighboring chunk.
+    if x == 0 || z == 0 || x == 15 || z == 15 {
+        return None;
+    }
+    let (dx, dz) = offset_of(facing);
+    if let Some(front) = grid.stair_facing(x + dx, z + dz, y, half) {
+        // Outer corner: block on the opposite side of the perpendicular
+        // neighbor's facing prevents forming a corner when it's our clone.
+        let (fx, fz) = offset_of(front);
+        if axis_of(front) != axis_of(facing)
+            && grid.stair_facing(x - fx, z - fz, y, half) != Some(facing)
+        {
+            return Some(if front == counter_clockwise(facing) {
                 "outer_left"
             } else {
                 "outer_right"
             });
         }
     }
-    let (ox, oz) = (x as isize - fx, z as isize - fz);
-    if let Some(front) = grid.stair_facing(ox, oz, y) {
-        if axis_of(front) != axis_of(facing) && can_take_shape(front, ox, oz, y, grid) {
-            return Some(if front == counter_clockwise(facing) {
+    if let Some(back) = grid.stair_facing(x - dx, z - dz, y, half) {
+        let (bx, bz) = offset_of(back);
+        if axis_of(back) != axis_of(facing)
+            && grid.stair_facing(x + bx, z + bz, y, half) != Some(facing)
+        {
+            return Some(if back == counter_clockwise(facing) {
                 "inner_left"
             } else {
                 "inner_right"
@@ -332,46 +338,456 @@ fn stair_shape(
     Some("straight")
 }
 
-/// Vanilla's `canTakeShape`: the diagonal in front of the neighbour must not
-/// already hold a stair facing the same way.
-#[allow(dead_code)]
-fn can_take_shape(
-    neighbour_facing: &'static str,
-    nx: isize,
-    nz: isize,
-    y: usize,
-    grid: &Grid<'_>,
-) -> bool {
-    let (dx, dz) = offset_of(neighbour_facing);
-    match grid.stair_facing(nx + dx, nz + dz, y) {
-        Some(diagonal) => diagonal != neighbour_facing,
-        None => true,
-    }
-}
-
-/// Java's chest pairing: two chests on the same axis as their facing become a
-/// left and a right half.
-fn chest_type(
-    facing: &'static str,
-    x: usize,
-    z: usize,
-    y: usize,
-    grid: &Grid<'_>,
-) -> &'static str {
-    // Vanilla `ChestBlock.getConnectedDirection`: a left half looks clockwise
-    // from its facing for its partner, a right half counter-clockwise. The pair
-    // therefore always sits across the facing, never along it.
-    let partners = [
-        (clockwise(facing), "left"),
-        (counter_clockwise(facing), "right"),
+/// Corrections whose data is stored in Bedrock block entities rather than the palette.
+/// Read the source coordinates, not mere proximity: rows of independent chests
+/// and pairs across chunk boundaries are common in storage systems.
+pub(crate) fn apply_block_entity_states(
+    grid: SectionGrid<'_>,
+    chunk_x: i32,
+    chunk_z: i32,
+    section_y: i8,
+    entities: &[NbtTag],
+) -> usize {
+    let SectionGrid { palette, indices } = grid;
+    type Pos = (i32, i32, i32);
+    let position = |entity: &NbtTag| -> Option<Pos> {
+        Some((
+            i32::try_from(entity.get_int("x")?).ok()?,
+            i32::try_from(entity.get_int("y")?).ok()?,
+            i32::try_from(entity.get_int("z")?).ok()?,
+        ))
+    };
+    let index_of = |(x, y, z): Pos| -> Option<usize> {
+        if x.div_euclid(16) != chunk_x
+            || z.div_euclid(16) != chunk_z
+            || y.div_euclid(16) != i32::from(section_y)
+        {
+            return None;
+        }
+        Some(
+            ((y.rem_euclid(16) as usize) << 8)
+                | ((z.rem_euclid(16) as usize) << 4)
+                | x.rem_euclid(16) as usize,
+        )
+    };
+    let pair = |entity: &NbtTag, y: i32| -> Option<Pos> {
+        Some((
+            i32::try_from(entity.get_int("pairx")?).ok()?,
+            y,
+            i32::try_from(entity.get_int("pairz")?).ok()?,
+        ))
+    };
+    let colors = [
+        "white",
+        "orange",
+        "magenta",
+        "light_blue",
+        "yellow",
+        "lime",
+        "pink",
+        "gray",
+        "light_gray",
+        "cyan",
+        "purple",
+        "blue",
+        "brown",
+        "green",
+        "red",
+        "black",
     ];
-    for (direction, half) in partners {
-        let (dx, dz) = offset_of(direction);
-        if grid.chest_facing(x as isize + dx, z as isize + dz, y) == Some(facing) {
-            return half;
+    let mut metadata = BTreeMap::new();
+    for entity in entities {
+        let Some(pos) = position(entity) else {
+            continue;
+        };
+        if index_of(pos).is_none() {
+            continue;
+        }
+        match entity.get_str("id") {
+            Some(
+                "Bed" | "minecraft:Bed" | "minecraft:bed" | "Chest" | "minecraft:Chest"
+                | "minecraft:chest" | "TrappedChest" | "PistonArm",
+            ) => {
+                metadata.insert(pos, entity);
+            }
+            _ => {}
         }
     }
-    "single"
+    if metadata.is_empty() {
+        return 0;
+    }
+    let current =
+        |pos: Pos| -> Option<&NbtTag> { palette.get(usize::from(*indices.get(index_of(pos)?)?)) };
+    let mut updates = BTreeMap::new();
+    for (&pos, entity) in &metadata {
+        let Some(slot) = index_of(pos) else { continue };
+        let Some(state) = current(pos) else { continue };
+        let name = state.get_str("Name").unwrap_or("");
+        let Some(props) = state.get("Properties") else {
+            continue;
+        };
+        if matches!(name, "minecraft:piston" | "minecraft:sticky_piston")
+            && entity.get_str("id") == Some("PistonArm")
+        {
+            let Some(state_value) = entity.get_int("State") else {
+                continue;
+            };
+            let extended = match state_value {
+                0 => false,
+                2 => true,
+                1 | 3 => entity
+                    .get_int("NewState")
+                    .map_or(state_value == 1, |s| s == 2),
+                _ => continue,
+            };
+            let mut wanted = state.clone();
+            if let Some(p) = wanted.get_mut("Properties") {
+                p.set("extended", bool_tag(extended));
+                updates.insert(slot, wanted);
+            }
+            continue;
+        }
+        let Some(facing) = props.get_str("facing").and_then(intern_facing) else {
+            continue;
+        };
+        if name.ends_with("_bed")
+            && matches!(
+                entity.get_str("id"),
+                Some("Bed" | "minecraft:Bed" | "minecraft:bed")
+            )
+        {
+            let Some(color) = entity
+                .get_int("color")
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|v| colors.get(v))
+            else {
+                continue;
+            };
+            let mut wanted = state.clone();
+            wanted.set("Name", NbtTag::String(format!("minecraft:{color}_bed")));
+            updates.insert(slot, wanted.clone());
+            // Some historical worlds only retain color on one half. Propagate
+            // it to the exact opposite part when the other half has no color.
+            let part = props.get_str("part");
+            let (dx, dz) = offset_of(facing);
+            let sign = match part {
+                Some("foot") => 1,
+                Some("head") => -1,
+                _ => continue,
+            };
+            let other = (pos.0 + dx as i32 * sign, pos.1, pos.2 + dz as i32 * sign);
+            if metadata
+                .get(&other)
+                .is_some_and(|e| e.get_int("color").is_some())
+            {
+                continue;
+            }
+            if let Some(other_state) = current(other)
+                && other_state
+                    .get_str("Name")
+                    .is_some_and(|n| n.ends_with("_bed"))
+                && other_state.get("Properties").is_some_and(|p| {
+                    p.get_str("facing") == Some(facing) && p.get_str("part") != part
+                })
+                && let Some(other_slot) = index_of(other)
+            {
+                let mut wanted = other_state.clone();
+                wanted.set("Name", NbtTag::String(format!("minecraft:{color}_bed")));
+                updates.insert(other_slot, wanted);
+            }
+        } else if matches!(name, "minecraft:chest" | "minecraft:trapped_chest") {
+            let Some(other) = pair(entity, pos.1) else {
+                continue;
+            };
+            let (lx, lz) = offset_of(clockwise(facing));
+            let (rx, rz) = offset_of(counter_clockwise(facing));
+            let (side, other_side) = if (other.0 - pos.0, other.2 - pos.2) == (lx as i32, lz as i32)
+            {
+                ("left", "right")
+            } else if (other.0 - pos.0, other.2 - pos.2) == (rx as i32, rz as i32) {
+                ("right", "left")
+            } else {
+                continue;
+            };
+            // When the partner is in this section, verify its facing and exact
+            // chest family, and reject conflicting explicit pair coordinates.
+            if let Some(other_slot) = index_of(other) {
+                let Some(other_state) = current(other) else {
+                    continue;
+                };
+                if other_state.get_str("Name") != Some(name)
+                    || other_state
+                        .get("Properties")
+                        .and_then(|p| p.get_str("facing"))
+                        != Some(facing)
+                    || metadata
+                        .get(&other)
+                        .and_then(|e| pair(e, pos.1))
+                        .is_some_and(|p| p != pos)
+                {
+                    continue;
+                }
+                let mut wanted = other_state.clone();
+                if let Some(p) = wanted.get_mut("Properties") {
+                    p.set("type", NbtTag::String(other_side.to_string()));
+                    updates.insert(other_slot, wanted);
+                }
+            }
+            let mut wanted = state.clone();
+            if let Some(p) = wanted.get_mut("Properties") {
+                p.set("type", NbtTag::String(side.to_string()));
+                updates.insert(slot, wanted);
+            }
+        }
+    }
+    let mut changed = 0;
+    for (slot, wanted) in updates {
+        if palette.get(usize::from(indices[slot])) == Some(&wanted) {
+            continue;
+        }
+        if let Some(index) = find_or_insert(palette, &wanted) {
+            indices[slot] = index;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Verify the special collision-head facing against the actual attached base
+/// where both positions lie in the section. This also resolves historical
+/// vertical head encodings that disagree with the current schema.
+pub(crate) fn reconcile_piston_heads(
+    grid: SectionGrid<'_>,
+    chunk_x: i32,
+    chunk_z: i32,
+    section_y: i8,
+    entities: &[NbtTag],
+) -> usize {
+    let SectionGrid { palette, indices } = grid;
+    if !palette
+        .iter()
+        .any(|entry| entry.get_str("Name") == Some("minecraft:piston_head"))
+    {
+        return 0;
+    }
+    let directions = [
+        ("north", 0, 0, -1),
+        ("south", 0, 0, 1),
+        ("east", 1, 0, 0),
+        ("west", -1, 0, 0),
+        ("up", 0, 1, 0),
+        ("down", 0, -1, 0),
+    ];
+    let read = |x: isize, y: isize, z: isize| -> Option<&NbtTag> {
+        if !(0..16).contains(&x) || !(0..16).contains(&y) || !(0..16).contains(&z) {
+            return None;
+        }
+        palette.get(usize::from(
+            *indices.get(((y as usize) << 8) | ((z as usize) << 4) | x as usize)?,
+        ))
+    };
+    let mut replacements = Vec::new();
+    let retracted: std::collections::BTreeSet<_> = entities
+        .iter()
+        .filter(|entity| {
+            entity.get_str("id") == Some("PistonArm")
+                && matches!(entity.get_int("State"), Some(3))
+                && entity.get_int("NewState").unwrap_or(0) == 0
+        })
+        .filter_map(|entity| {
+            Some((
+                entity.get_int("x")?,
+                entity.get_int("y")?,
+                entity.get_int("z")?,
+            ))
+        })
+        .collect();
+    for slot in 0..indices.len() {
+        let Some(head) = palette.get(usize::from(indices[slot])) else {
+            continue;
+        };
+        if head.get_str("Name") != Some("minecraft:piston_head") {
+            continue;
+        }
+        let (x, y, z) = (
+            (slot & 15) as isize,
+            (slot >> 8) as isize,
+            ((slot >> 4) & 15) as isize,
+        );
+        let candidates: Vec<_> = directions
+            .iter()
+            .filter_map(|&(facing, dx, dy, dz)| {
+                let base = read(x - dx, y - dy, z - dz)?;
+                let typ = match base.get_str("Name")? {
+                    "minecraft:piston" => "normal",
+                    "minecraft:sticky_piston" => "sticky",
+                    _ => return None,
+                };
+                let p = base.get("Properties")?;
+                (p.get_str("facing") == Some(facing) && p.get_str("extended") == Some("true"))
+                    .then_some((facing, typ))
+            })
+            .collect();
+        if candidates.is_empty() {
+            let retracting = directions.iter().any(|&(facing, dx, dy, dz)| {
+                let (bx, by, bz) = (x - dx, y - dy, z - dz);
+                let world = (
+                    i64::from(chunk_x) * 16 + bx as i64,
+                    i64::from(section_y) * 16 + by as i64,
+                    i64::from(chunk_z) * 16 + bz as i64,
+                );
+                retracted.contains(&world)
+                    && read(bx, by, bz).is_some_and(|base| {
+                        matches!(
+                            base.get_str("Name"),
+                            Some("minecraft:piston" | "minecraft:sticky_piston")
+                        ) && base.get("Properties").and_then(|p| p.get_str("facing"))
+                            == Some(facing)
+                    })
+            });
+            if retracting {
+                replacements.push((slot, palette[0].clone()));
+            }
+        }
+        if let [(facing, typ)] = candidates.as_slice() {
+            let mut wanted = head.clone();
+            if let Some(p) = wanted.get_mut("Properties") {
+                p.set("facing", NbtTag::String((*facing).to_string()));
+                p.set("type", NbtTag::String((*typ).to_string()));
+                if &wanted != head {
+                    replacements.push((slot, wanted));
+                }
+            }
+        }
+    }
+    let mut changed = 0;
+    for (slot, wanted) in replacements {
+        if let Some(index) = find_or_insert(palette, &wanted) {
+            indices[slot] = index;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Structural payload the Java palette carries but Bedrock block states lack.
+/// Keep this independent from inventory/contents so omitting payloads does not
+/// change the shape or color of the converted world.
+#[derive(Clone, Copy)]
+pub(super) enum JavaBlockMetadata {
+    Bed(u8),
+    Piston {
+        extended: bool,
+        sticky: bool,
+    },
+    Chest {
+        pair: Option<(isize, isize)>,
+        lead: bool,
+    },
+}
+
+pub(super) fn java_block_metadata(
+    name: &str,
+    props: &BTreeMap<String, String>,
+) -> Option<JavaBlockMetadata> {
+    let short = name.strip_prefix("minecraft:")?;
+    if let Some(color) = short.strip_suffix("_bed") {
+        let colors = [
+            "white",
+            "orange",
+            "magenta",
+            "light_blue",
+            "yellow",
+            "lime",
+            "pink",
+            "gray",
+            "light_gray",
+            "cyan",
+            "purple",
+            "blue",
+            "brown",
+            "green",
+            "red",
+            "black",
+        ];
+        return colors
+            .iter()
+            .position(|c| *c == color)
+            .map(|i| JavaBlockMetadata::Bed(i as u8));
+    }
+    if matches!(short, "piston" | "sticky_piston") {
+        return Some(JavaBlockMetadata::Piston {
+            extended: props.get("extended").is_some_and(|v| v == "true"),
+            sticky: short == "sticky_piston",
+        });
+    }
+    if matches!(short, "chest" | "trapped_chest") {
+        let facing = props.get("facing").and_then(|v| intern_facing(v))?;
+        let typ = props.get("type").map(String::as_str).unwrap_or("single");
+        let pair = match typ {
+            "left" => Some(offset_of(clockwise(facing))),
+            "right" => Some(offset_of(counter_clockwise(facing))),
+            _ => None,
+        };
+        return Some(JavaBlockMetadata::Chest {
+            pair,
+            lead: typ == "right",
+        });
+    }
+    None
+}
+
+pub(super) fn write_java_block_metadata(
+    metadata: JavaBlockMetadata,
+    x: i32,
+    y: i32,
+    z: i32,
+    existing: Option<&mut NbtTag>,
+) -> Option<NbtTag> {
+    let id = match metadata {
+        JavaBlockMetadata::Bed(_) => "Bed",
+        JavaBlockMetadata::Piston { .. } => "PistonArm",
+        JavaBlockMetadata::Chest { .. } => "Chest",
+    };
+    let mut created = crate::nbt::compound([
+        ("id", NbtTag::String(id.to_string())),
+        ("x", NbtTag::Int(x)),
+        ("y", NbtTag::Int(y)),
+        ("z", NbtTag::Int(z)),
+        ("isMovable", NbtTag::Byte(1)),
+    ]);
+    let generated = existing.is_none();
+    let tag = match existing {
+        Some(tag) => tag,
+        None => &mut created,
+    };
+    // For a trapped chest Bedrock uses Chest, with the distinction on the block.
+    tag.set("id", NbtTag::String(id.to_string()));
+    match metadata {
+        JavaBlockMetadata::Bed(color) => {
+            tag.set("color", NbtTag::Byte(color as i8));
+        }
+        JavaBlockMetadata::Piston { extended, sticky } => {
+            let state = if extended { 2 } else { 0 };
+            let progress = if extended { 1.0 } else { 0.0 };
+            tag.set("State", NbtTag::Byte(state));
+            tag.set("NewState", NbtTag::Byte(state));
+            tag.set("Sticky", NbtTag::Byte(i8::from(sticky)));
+            tag.set("Progress", NbtTag::Float(progress));
+            tag.set("LastProgress", NbtTag::Float(progress));
+        }
+        JavaBlockMetadata::Chest { pair, lead } => {
+            for key in ["pairx", "pairz", "pairlead"] {
+                tag.remove(key);
+            }
+            if let Some((dx, dz)) = pair {
+                tag.set("pairx", NbtTag::Int(x + dx as i32));
+                tag.set("pairz", NbtTag::Int(z + dz as i32));
+                tag.set("pairlead", NbtTag::Byte(i8::from(lead)));
+            }
+        }
+    }
+    generated.then_some(created)
 }
 
 fn clockwise(facing: &'static str) -> &'static str {
@@ -492,13 +908,31 @@ mod tests {
             indices: &mut indices,
         });
         let middle = cell(5, 4);
-        assert_eq!(property_at(&palette, &indices, middle, "east").as_deref(), Some("true"));
-        assert_eq!(property_at(&palette, &indices, middle, "west").as_deref(), Some("true"));
-        assert_eq!(property_at(&palette, &indices, middle, "north").as_deref(), Some("false"));
-        assert_eq!(property_at(&palette, &indices, middle, "south").as_deref(), Some("false"));
+        assert_eq!(
+            property_at(&palette, &indices, middle, "east").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            property_at(&palette, &indices, middle, "west").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            property_at(&palette, &indices, middle, "north").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            property_at(&palette, &indices, middle, "south").as_deref(),
+            Some("false")
+        );
         let end = cell(4, 4);
-        assert_eq!(property_at(&palette, &indices, end, "east").as_deref(), Some("true"));
-        assert_eq!(property_at(&palette, &indices, end, "west").as_deref(), Some("false"));
+        assert_eq!(
+            property_at(&palette, &indices, end, "east").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            property_at(&palette, &indices, end, "west").as_deref(),
+            Some("false")
+        );
     }
 
     #[test]
@@ -513,10 +947,16 @@ mod tests {
             indices: &mut indices,
         });
         let fence = cell(4, 4);
-        assert_eq!(property_at(&palette, &indices, fence, "east").as_deref(), Some("true"));
+        assert_eq!(
+            property_at(&palette, &indices, fence, "east").as_deref(),
+            Some("true")
+        );
         // Java would attach the fence to stone, but that needs a full-cube
         // table; until then the connection must stay off rather than be guessed.
-        assert_eq!(property_at(&palette, &indices, fence, "west").as_deref(), Some("false"));
+        assert_eq!(
+            property_at(&palette, &indices, fence, "west").as_deref(),
+            Some("false")
+        );
     }
 
     #[test]
@@ -531,8 +971,14 @@ mod tests {
             indices: &mut indices,
         });
         let pane = cell(4, 4);
-        assert_eq!(property_at(&palette, &indices, pane, "east").as_deref(), Some("false"));
-        assert_eq!(property_at(&palette, &indices, pane, "west").as_deref(), Some("true"));
+        assert_eq!(
+            property_at(&palette, &indices, pane, "east").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            property_at(&palette, &indices, pane, "west").as_deref(),
+            Some("true")
+        );
     }
 
     #[test]
@@ -545,7 +991,13 @@ mod tests {
             (
                 cell(4, 4),
                 "minecraft:cobblestone_wall",
-                &[("north", "tall"), ("east", "low"), ("south", "none"), ("west", "none"), ("up", "true")],
+                &[
+                    ("north", "tall"),
+                    ("east", "low"),
+                    ("south", "none"),
+                    ("west", "none"),
+                    ("up", "true"),
+                ],
             ),
             (cell(5, 4), "minecraft:mossy_cobblestone_wall", &[]),
         ]);
@@ -559,17 +1011,49 @@ mod tests {
     }
 
     #[test]
-    fn stairs_are_left_untouched_while_the_shape_rule_is_disabled() {
-        // Bedrock 1.26.60 carries no corner state, so `shape` cannot survive a
-        // mapping. Deriving it is a real option, but the first implementation
-        // increased block mismatches by about a thousand on a real world, which
-        // means the direction convention it assumed is wrong. Until a
-        // ground-truth fixture settles that, stairs keep the mapped default -
-        // and this test pins that, so enabling the rule has to delete it.
+    fn explicit_stairs_corner_is_preserved_and_legacy_inference_respects_half() {
         let (mut palette, mut indices) = grid(&[
-            (cell(3, 1), "minecraft:oak_stairs", &[("facing", "east"), ("half", "bottom")]),
-            (cell(4, 1), "minecraft:oak_stairs", &[("facing", "east"), ("half", "bottom")]),
-            (cell(4, 2), "minecraft:oak_stairs", &[("facing", "south"), ("half", "bottom")]),
+            (
+                cell(5, 5),
+                "minecraft:oak_stairs",
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("shape", "straight"),
+                ],
+            ),
+            (
+                cell(5, 4),
+                "minecraft:oak_stairs",
+                &[
+                    ("facing", "west"),
+                    ("half", "bottom"),
+                    ("shape", "straight"),
+                ],
+            ),
+            (
+                cell(8, 5),
+                "minecraft:oak_stairs",
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("shape", "straight"),
+                ],
+            ),
+            (
+                cell(8, 4),
+                "minecraft:oak_stairs",
+                &[("facing", "west"), ("half", "top"), ("shape", "straight")],
+            ),
+            (
+                cell(10, 5),
+                "minecraft:oak_stairs",
+                &[
+                    ("facing", "north"),
+                    ("half", "bottom"),
+                    ("shape", "inner_right"),
+                ],
+            ),
         ]);
         let before = palette.clone();
         let changed = apply(SectionGrid {
@@ -578,36 +1062,68 @@ mod tests {
         });
         assert_eq!(changed, 0);
         assert_eq!(palette, before);
+        apply_with_stairs(
+            SectionGrid {
+                palette: &mut palette,
+                indices: &mut indices,
+            },
+            true,
+        );
+        assert_eq!(
+            property_at(&palette, &indices, cell(5, 5), "shape").as_deref(),
+            Some("outer_left")
+        );
+        assert_eq!(
+            property_at(&palette, &indices, cell(8, 5), "shape").as_deref(),
+            Some("straight")
+        );
     }
 
     #[test]
-    fn chests_pair_only_along_their_facing_axis() {
-        // Two chests stacked along their facing axis are not a double chest: a
-        // pair always sits across the facing, never in front of it.
+    fn chest_pairs_use_exact_coordinates_not_adjacency() {
         let (mut palette, mut indices) = grid(&[
-            (cell(3, 5), "minecraft:chest", &[("facing", "north")]),
-            (cell(3, 6), "minecraft:chest", &[("facing", "north")]),
+            (
+                cell(5, 1),
+                "minecraft:chest",
+                &[("facing", "north"), ("type", "single")],
+            ),
+            (
+                cell(6, 1),
+                "minecraft:chest",
+                &[("facing", "north"), ("type", "single")],
+            ),
+            (
+                cell(7, 1),
+                "minecraft:chest",
+                &[("facing", "north"), ("type", "single")],
+            ),
         ]);
         apply(SectionGrid {
             palette: &mut palette,
             indices: &mut indices,
         });
         assert_eq!(
-            property_at(&palette, &indices, cell(3, 5), "type").as_deref(),
+            property_at(&palette, &indices, cell(5, 1), "type").as_deref(),
             Some("single")
         );
-
-        // Facing north, a pair sits across the facing: along x. Vanilla names the
-        // half whose partner is clockwise from its facing the left one, so with
-        // north that is the eastward partner.
-        let (mut palette, mut indices) = grid(&[
-            (cell(5, 1), "minecraft:chest", &[("facing", "north")]),
-            (cell(6, 1), "minecraft:chest", &[("facing", "north")]),
+        let entity = compound([
+            ("id", tag_string("Chest")),
+            ("x", NbtTag::Int(-11)),
+            ("y", NbtTag::Int(0)),
+            ("z", NbtTag::Int(1)),
+            ("pairx", NbtTag::Int(-10)),
+            ("pairz", NbtTag::Int(1)),
         ]);
-        apply(SectionGrid {
-            palette: &mut palette,
-            indices: &mut indices,
-        });
+        apply_block_entity_states(
+            SectionGrid {
+                palette: &mut palette,
+                indices: &mut indices,
+            },
+            -1,
+            0,
+            0,
+            &[entity],
+        );
         assert_eq!(
             property_at(&palette, &indices, cell(5, 1), "type").as_deref(),
             Some("left")
@@ -616,6 +1132,139 @@ mod tests {
             property_at(&palette, &indices, cell(6, 1), "type").as_deref(),
             Some("right")
         );
+        assert_eq!(
+            property_at(&palette, &indices, cell(7, 1), "type").as_deref(),
+            Some("single")
+        );
+    }
+
+    #[test]
+    fn bed_color_reaches_both_parts_at_negative_coordinates() {
+        let (mut palette, mut indices) = grid(&[
+            (
+                cell(2, 1),
+                "minecraft:red_bed",
+                &[("facing", "south"), ("part", "foot")],
+            ),
+            (
+                cell(2, 2),
+                "minecraft:red_bed",
+                &[("facing", "south"), ("part", "head")],
+            ),
+        ]);
+        let entity = compound([
+            ("id", tag_string("Bed")),
+            ("x", NbtTag::Int(-14)),
+            ("y", NbtTag::Int(-16)),
+            ("z", NbtTag::Int(-15)),
+            ("color", NbtTag::Byte(11)),
+        ]);
+        let changed = apply_block_entity_states(
+            SectionGrid {
+                palette: &mut palette,
+                indices: &mut indices,
+            },
+            -1,
+            -1,
+            -1,
+            &[entity],
+        );
+        assert_eq!(changed, 2);
+        for slot in [cell(2, 1), cell(2, 2)] {
+            assert_eq!(
+                palette[indices[slot] as usize].get_str("Name"),
+                Some("minecraft:blue_bed")
+            );
+        }
+    }
+
+    #[test]
+    fn java_block_metadata_round_trips_cross_chunk_chest_and_bed() {
+        let left_props = BTreeMap::from([
+            ("facing".into(), "north".into()),
+            ("type".into(), "left".into()),
+        ]);
+        let right_props = BTreeMap::from([
+            ("facing".into(), "north".into()),
+            ("type".into(), "right".into()),
+        ]);
+        let left = write_java_block_metadata(
+            java_block_metadata("minecraft:chest", &left_props).unwrap(),
+            -1,
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let right = write_java_block_metadata(
+            java_block_metadata("minecraft:chest", &right_props).unwrap(),
+            0,
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(left.get_int("pairx"), Some(0));
+        assert_eq!(right.get_int("pairx"), Some(-1));
+        assert_eq!(right.get_int("pairlead"), Some(1));
+        for (chunk, x, entity, side) in [(-1, 15, left, "left"), (0, 0, right, "right")] {
+            let (mut pal, mut ind) = grid(&[(
+                cell(x, 1),
+                "minecraft:chest",
+                &[("facing", "north"), ("type", "single")],
+            )]);
+            apply_block_entity_states(
+                SectionGrid {
+                    palette: &mut pal,
+                    indices: &mut ind,
+                },
+                chunk,
+                0,
+                0,
+                &[entity],
+            );
+            assert_eq!(
+                property_at(&pal, &ind, cell(x, 1), "type").as_deref(),
+                Some(side)
+            );
+        }
+        for (chunk, x, part) in [(-1, 15, "foot"), (0, 0, "head")] {
+            let props = BTreeMap::from([
+                ("facing".into(), "east".into()),
+                ("part".into(), part.into()),
+            ]);
+            let entity = write_java_block_metadata(
+                java_block_metadata("minecraft:blue_bed", &props).unwrap(),
+                chunk * 16 + x as i32,
+                0,
+                2,
+                None,
+            )
+            .unwrap();
+            let (mut pal, mut ind) = grid(&[(
+                cell(x, 2),
+                "minecraft:red_bed",
+                &[("facing", "east"), ("part", part)],
+            )]);
+            apply_block_entity_states(
+                SectionGrid {
+                    palette: &mut pal,
+                    indices: &mut ind,
+                },
+                chunk,
+                0,
+                0,
+                &[entity],
+            );
+            assert_eq!(
+                pal[ind[cell(x, 2)] as usize].get_str("Name"),
+                Some("minecraft:blue_bed")
+            );
+            assert_eq!(
+                property_at(&pal, &ind, cell(x, 2), "part").as_deref(),
+                Some(part)
+            );
+        }
     }
 
     #[test]

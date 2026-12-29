@@ -9,7 +9,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Protocol revision. Bump when a command or event changes shape.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+// First byte cannot be confused with a v1 Command discriminant or batch boolean.
+const FRAME: [u8; 3] = [b'W', b'P', PROTOCOL_VERSION as u8];
+
+mod settings;
+pub use settings::{Difficulty, GameMode, WorldSettings};
 
 /// Which side of the conversion the user picked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -122,6 +127,8 @@ pub struct ConversionRequest {
     pub compression_level: u32,
     /// Replace an existing target directory.
     pub overwrite: bool,
+    /// Optional output settings; None fields preserve the source.
+    pub settings: WorldSettings,
 }
 
 /// Commands sent from the UI to the native module.
@@ -193,6 +200,10 @@ pub struct WorldInfo {
     /// for compatibility with existing native event encoders.
     #[serde(default)]
     pub map_preview: String,
+    /// Read-only source values used as the reference in the conversion sheet.
+    pub settings: WorldSettings,
+    /// Source hardcore state (restricts game mode and difficulty; not an override).
+    pub hardcore: bool,
 }
 
 impl WorldInfo {
@@ -317,6 +328,16 @@ pub enum Event {
         /// Last finished report, if any.
         last_report: Option<ReportSummary>,
     },
+    /// Result of handing an existing output location to the system file manager.
+    /// An empty error confirms only that the operating system launch succeeded.
+    OutputOpened {
+        /// Output path echoed from the request.
+        path: String,
+        /// Failure reason, if the output is missing or launch failed.
+        error: Option<String>,
+    },
+    /// A sample of the real terrain conversion pool, not configured maxima.
+    Workers { active: u32, total: u32 },
 }
 
 /// One event with a monotonic sequence number.
@@ -339,12 +360,19 @@ pub struct EventBatch {
 
 /// Encodes a command for `submit_command`.
 pub fn encode_command(command: &Command) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(command)
+    postcard::to_allocvec(&(FRAME, command))
 }
 
 /// Decodes a command inside the native module.
 pub fn decode_command(bytes: &[u8]) -> Result<Command, postcard::Error> {
-    postcard::from_bytes(bytes)
+    decode_frame(bytes)
+}
+
+fn decode_frame<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
+    let payload = bytes.strip_prefix(&FRAME).ok_or(postcard::Error::DeserializeBadEncoding)?;
+    let (value, tail) = postcard::take_from_bytes(payload)?;
+    if !tail.is_empty() { return Err(postcard::Error::DeserializeBadEncoding); }
+    Ok(value)
 }
 
 /// Encodes an event batch for `read_events`.
@@ -355,12 +383,12 @@ pub fn encode_batch(batch: &EventBatch) -> Result<Vec<u8>, postcard::Error> {
 /// Encode a borrowed queue prefix without cloning icons, reports or warnings.
 /// Postcard encodes the two fields in declaration order, without field names.
 pub fn encode_events(gap: bool, events: &[SequencedEvent]) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(&(gap, events))
+    postcard::to_allocvec(&(FRAME, gap, events))
 }
 
 /// Decodes an event batch inside the WebAssembly module.
 pub fn decode_batch(bytes: &[u8]) -> Result<EventBatch, postcard::Error> {
-    postcard::from_bytes(bytes)
+    decode_frame(bytes)
 }
 
 #[cfg(test)]
@@ -380,9 +408,12 @@ mod tests {
                 jobs: 0,
                 compression_level: 6,
                 overwrite: false,
+                settings: WorldSettings::default(),
             },
         };
         let bytes = encode_command(&command).expect("encode");
+        assert!(decode_command(&postcard::to_allocvec(&Command::Cancel).unwrap()).is_err());
+        assert!(decode_command(&[bytes.as_slice(), &[1]].concat()).is_err());
         let decoded = decode_command(&bytes).expect("decode");
         assert_eq!(format!("{decoded:?}"), format!("{command:?}"));
     }
@@ -406,8 +437,8 @@ mod tests {
         let bytes = encode_batch(&batch).expect("encode");
         assert_eq!(
             bytes,
-            postcard::to_allocvec(&batch).unwrap(),
-            "unchanged wire format"
+            postcard::to_allocvec(&(FRAME, &batch)).unwrap(),
+            "borrowed and owned frames agree"
         );
         assert_eq!(decode_batch(&bytes).expect("decode"), batch);
     }

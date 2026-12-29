@@ -46,23 +46,7 @@ pub(super) fn convert(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(WorldPortError::io(destination, error)),
     }
-    let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    // Refuse a staging directory inside the source world, even via a symlink.
-    let source_dir = io_result(&plan.source, fs::canonicalize(&plan.source))?;
-    let mut ancestor = parent;
-    while !ancestor.exists() {
-        ancestor = ancestor.parent().filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-    }
-    if io_result(ancestor, fs::canonicalize(ancestor))?.starts_with(&source_dir) {
-        return Err(WorldPortError::invalid("archive output must be outside the source world"));
-    }
-    io_result(parent, fs::create_dir_all(parent))?;
-    let parent = io_result(parent, fs::canonicalize(parent))?;
-    if parent.starts_with(&source_dir) {
-        return Err(WorldPortError::invalid("archive output must be outside the source world"));
-    }
+    let parent = super::directory::destination_parent(&plan.source,destination)?;
     let staging = io_result(&parent, tempfile::Builder::new().prefix(".worldport-").tempdir_in(&parent))?;
     let mut staged_plan = plan.clone();
     staged_plan.target = staging.path().join("world");

@@ -1,6 +1,6 @@
 [package]
 name = "worldport-core"
-version = "0.0.16"
+version = "0.0.18"
 edition = "2024"
 license = "GPL-3.0"
 publish = false
@@ -8,6 +8,7 @@ description = "WorldPort conversion engine: Minecraft Bedrock <-> Java worlds"
 build = "build.rs"
 
 [dependencies]
+worldport-protocol.workspace = true
 bedrock-nbt.workspace = true
 bedrock-leveldb.workspace = true
 bedrock-world.workspace = true

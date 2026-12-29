@@ -93,8 +93,8 @@ pub fn bedrock_to_java(be: &NbtTag, uuid: [i32; 4], data_version: i32) -> NbtTag
     if let Some(saturation) = be.get_f64("foodSaturationLevel") {
         out.insert("foodSaturationLevel".to_string(), NbtTag::Float(saturation as f32));
     }
-    if let Some(game_type) = be.get_int("PlayerGameType") {
-        out.insert("playerGameType".to_string(), NbtTag::Int(game_type as i32));
+    if let Some(mode) = be.get_int("PlayerGameType").and_then(|id|crate::convert::settings::game_mode(id,true)) {
+        out.insert("playerGameType".to_string(), NbtTag::Int(crate::convert::settings::mode_id(mode,false)));
     }
     if let Some(dimension) = be.get_int("DimensionId") {
         out.insert(
@@ -255,8 +255,8 @@ pub fn java_to_bedrock(je: &NbtTag) -> NbtTag {
             NbtTag::Float(saturation as f32),
         );
     }
-    if let Some(game_type) = je.get_int("playerGameType") {
-        out.insert("PlayerGameType".to_string(), NbtTag::Int(game_type as i32));
+    if let Some(mode) = je.get_int("playerGameType").and_then(|id|crate::convert::settings::game_mode(id,false)) {
+        out.insert("PlayerGameType".to_string(), NbtTag::Int(crate::convert::settings::mode_id(mode,true)));
     }
     if let Some(dimension) = je.get_str("Dimension") {
         out.insert(

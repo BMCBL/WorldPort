@@ -832,308 +832,346 @@
     "unstable": 0
   },
   "be 1.12.0.28 BE->JE": {
-    "declared_loss": 139,
-    "exact": 2088,
+    "declared_loss": 119,
+    "exact": 2460,
+    "invalid_target": 231,
     "silent_loss": 0,
     "states": 3192,
-    "unmapped": 405,
-    "unstable": 281
+    "unmapped": 222,
+    "unstable": 160
   },
   "be 1.13.3.0 BE->JE": {
-    "declared_loss": 146,
-    "exact": 1929,
+    "declared_loss": 122,
+    "exact": 2310,
+    "invalid_target": 218,
     "silent_loss": 0,
     "states": 3045,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.14.1.4 BE->JE": {
-    "declared_loss": 160,
-    "exact": 1975,
+    "declared_loss": 122,
+    "exact": 2370,
+    "invalid_target": 242,
     "silent_loss": 0,
     "states": 3129,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.14.20.1 BE->JE": {
-    "declared_loss": 160,
-    "exact": 1975,
+    "declared_loss": 122,
+    "exact": 2370,
+    "invalid_target": 242,
     "silent_loss": 0,
     "states": 3129,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.14.32.1 BE->JE": {
-    "declared_loss": 160,
-    "exact": 1975,
+    "declared_loss": 122,
+    "exact": 2370,
+    "invalid_target": 242,
     "silent_loss": 0,
     "states": 3129,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.14.60.5 BE->JE": {
-    "declared_loss": 160,
-    "exact": 1975,
+    "declared_loss": 122,
+    "exact": 2370,
+    "invalid_target": 242,
     "silent_loss": 0,
     "states": 3129,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.16.1.02 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5288,
+    "declared_loss": 286,
+    "exact": 5683,
+    "invalid_target": 268,
     "silent_loss": 0,
     "states": 6632,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.16.101.01 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5288,
+    "declared_loss": 286,
+    "exact": 5683,
+    "invalid_target": 246,
     "silent_loss": 0,
     "states": 6611,
-    "unmapped": 415,
-    "unstable": 290
+    "unmapped": 227,
+    "unstable": 169
   },
   "be 1.16.20.03 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5288,
+    "declared_loss": 286,
+    "exact": 5683,
+    "invalid_target": 244,
     "silent_loss": 0,
     "states": 6608,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.16.201.02 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5288,
+    "declared_loss": 286,
+    "exact": 5683,
+    "invalid_target": 246,
     "silent_loss": 0,
     "states": 6611,
-    "unmapped": 415,
-    "unstable": 290
+    "unmapped": 227,
+    "unstable": 169
   },
   "be 1.16.210.06 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5252,
+    "declared_loss": 286,
+    "exact": 5647,
+    "invalid_target": 246,
     "silent_loss": 0,
     "states": 6575,
-    "unmapped": 415,
-    "unstable": 290
+    "unmapped": 227,
+    "unstable": 169
   },
   "be 1.16.221.01 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5252,
+    "declared_loss": 286,
+    "exact": 5647,
+    "invalid_target": 246,
     "silent_loss": 0,
     "states": 6575,
-    "unmapped": 415,
-    "unstable": 290
+    "unmapped": 227,
+    "unstable": 169
   },
   "be 1.16.40.02 BE->JE": {
-    "declared_loss": 324,
-    "exact": 5288,
+    "declared_loss": 286,
+    "exact": 5683,
+    "invalid_target": 244,
     "silent_loss": 0,
     "states": 6608,
-    "unmapped": 414,
-    "unstable": 290
+    "unmapped": 226,
+    "unstable": 169
   },
   "be 1.17.1.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 6270,
+    "declared_loss": 347,
+    "exact": 6665,
+    "invalid_target": 246,
     "silent_loss": 0,
     "states": 7682,
-    "unmapped": 443,
-    "unstable": 290
+    "unmapped": 255,
+    "unstable": 169
   },
   "be 1.17.11.01 BE->JE": {
-    "declared_loss": 393,
-    "exact": 6398,
+    "declared_loss": 355,
+    "exact": 6793,
+    "invalid_target": 280,
     "silent_loss": 0,
     "states": 7852,
-    "unmapped": 443,
-    "unstable": 290
+    "unmapped": 255,
+    "unstable": 169
   },
   "be 1.17.34.02 BE->JE": {
-    "declared_loss": 393,
-    "exact": 6466,
+    "declared_loss": 355,
+    "exact": 6861,
+    "invalid_target": 280,
     "silent_loss": 0,
     "states": 7944,
-    "unmapped": 467,
-    "unstable": 290
+    "unmapped": 279,
+    "unstable": 169
   },
   "be 1.17.41.01 BE->JE": {
-    "declared_loss": 395,
-    "exact": 6465,
+    "declared_loss": 357,
+    "exact": 6860,
+    "invalid_target": 280,
     "silent_loss": 0,
     "states": 7948,
-    "unmapped": 470,
-    "unstable": 290
+    "unmapped": 282,
+    "unstable": 169
   },
   "be 1.18.1.02 BE->JE": {
-    "declared_loss": 395,
-    "exact": 6465,
+    "declared_loss": 357,
+    "exact": 6860,
+    "invalid_target": 280,
     "silent_loss": 0,
     "states": 7948,
-    "unmapped": 470,
-    "unstable": 290
+    "unmapped": 282,
+    "unstable": 169
   },
   "be 1.18.12.01 BE->JE": {
-    "declared_loss": 389,
-    "exact": 6468,
+    "declared_loss": 351,
+    "exact": 6863,
+    "invalid_target": 280,
     "silent_loss": 0,
     "states": 7946,
-    "unmapped": 471,
-    "unstable": 290
+    "unmapped": 283,
+    "unstable": 169
   },
   "be 1.18.31.04 BE->JE": {
-    "declared_loss": 381,
-    "exact": 6703,
+    "declared_loss": 349,
+    "exact": 7099,
+    "invalid_target": 298,
     "silent_loss": 0,
     "states": 8228,
-    "unmapped": 517,
-    "unstable": 275
+    "unmapped": 313,
+    "unstable": 169
   },
   "be 1.19.11.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 6808,
+    "declared_loss": 353,
+    "exact": 7220,
+    "invalid_target": 282,
     "silent_loss": 0,
     "states": 8289,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.2.02 BE->JE": {
-    "declared_loss": 385,
-    "exact": 6808,
+    "declared_loss": 353,
+    "exact": 7220,
+    "invalid_target": 282,
     "silent_loss": 0,
     "states": 8289,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.22.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 6810,
+    "declared_loss": 353,
+    "exact": 7222,
+    "invalid_target": 282,
     "silent_loss": 0,
     "states": 8291,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.31.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 6810,
+    "declared_loss": 353,
+    "exact": 7222,
+    "invalid_target": 282,
     "silent_loss": 0,
     "states": 8291,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.41.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 6810,
+    "declared_loss": 353,
+    "exact": 7222,
+    "invalid_target": 282,
     "silent_loss": 0,
     "states": 8291,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.51.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 10985,
+    "declared_loss": 353,
+    "exact": 11397,
+    "invalid_target": 284,
     "silent_loss": 0,
     "states": 12468,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.63.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 11051,
+    "declared_loss": 353,
+    "exact": 11463,
+    "invalid_target": 284,
     "silent_loss": 0,
     "states": 12534,
-    "unmapped": 485,
-    "unstable": 275
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.73.02 BE->JE": {
-    "declared_loss": 385,
-    "exact": 11082,
+    "declared_loss": 353,
+    "exact": 11478,
+    "invalid_target": 290,
     "silent_loss": 0,
     "states": 12555,
-    "unmapped": 485,
-    "unstable": 260
+    "unmapped": 265,
+    "unstable": 169
   },
   "be 1.19.83.01 BE->JE": {
-    "declared_loss": 385,
-    "exact": 11685,
+    "declared_loss": 353,
+    "exact": 12081,
+    "invalid_target": 292,
     "silent_loss": 0,
     "states": 13136,
-    "unmapped": 485,
-    "unstable": 236
+    "unmapped": 265,
+    "unstable": 145
   },
   "be 1.20.1.02 BE->JE": {
-    "declared_loss": 364,
-    "exact": 11716,
+    "declared_loss": 332,
+    "exact": 12086,
+    "invalid_target": 313,
     "silent_loss": 0,
     "states": 13141,
-    "unmapped": 475,
-    "unstable": 221
+    "unmapped": 265,
+    "unstable": 145
   },
   "be 1.20.15.01 BE->JE": {
-    "declared_loss": 363,
-    "exact": 11749,
+    "declared_loss": 331,
+    "exact": 12087,
+    "invalid_target": 313,
     "silent_loss": 0,
     "states": 13141,
-    "unmapped": 475,
-    "unstable": 191
+    "unmapped": 265,
+    "unstable": 145
   },
   "be 1.20.32.03 BE->JE": {
-    "declared_loss": 363,
-    "exact": 11821,
+    "declared_loss": 331,
+    "exact": 12087,
+    "invalid_target": 301,
     "silent_loss": 0,
     "states": 13129,
-    "unmapped": 459,
-    "unstable": 154
+    "unmapped": 265,
+    "unstable": 145
   },
   "be 1.20.41.02 BE->JE": {
-    "declared_loss": 363,
-    "exact": 11821,
+    "declared_loss": 331,
+    "exact": 12087,
+    "invalid_target": 293,
     "silent_loss": 0,
     "states": 13121,
-    "unmapped": 459,
-    "unstable": 154
+    "unmapped": 265,
+    "unstable": 145
   },
   "be 1.20.51.01 BE->JE": {
-    "declared_loss": 411,
-    "exact": 12791,
+    "declared_loss": 379,
+    "exact": 13057,
+    "invalid_target": 293,
     "silent_loss": 0,
     "states": 14127,
-    "unmapped": 459,
-    "unstable": 142
+    "unmapped": 265,
+    "unstable": 133
   },
   "be 1.20.61.01 BE->JE": {
-    "declared_loss": 443,
-    "exact": 12791,
+    "declared_loss": 411,
+    "exact": 13057,
+    "invalid_target": 299,
     "silent_loss": 0,
     "states": 14133,
-    "unmapped": 427,
-    "unstable": 142
+    "unmapped": 233,
+    "unstable": 133
   },
   "be 1.20.72.01 BE->JE": {
-    "declared_loss": 431,
-    "exact": 12892,
+    "declared_loss": 399,
+    "exact": 13158,
+    "invalid_target": 299,
     "silent_loss": 0,
     "states": 14149,
-    "unmapped": 427,
-    "unstable": 69
+    "unmapped": 233,
+    "unstable": 60
   },
   "be 1.20.80.05 BE->JE": {
-    "declared_loss": 431,
-    "exact": 12926,
+    "declared_loss": 399,
+    "exact": 13172,
+    "invalid_target": 299,
     "silent_loss": 0,
     "states": 14140,
-    "unmapped": 407,
-    "unstable": 46
+    "unmapped": 233,
+    "unstable": 37
   },
   "be 1.21.0.03 BE->JE": {
-    "declared_loss": 463,
-    "exact": 12950,
+    "declared_loss": 431,
+    "exact": 13170,
+    "invalid_target": 305,
     "silent_loss": 0,
     "states": 14160,
-    "unmapped": 381,
-    "unstable": 30
+    "unmapped": 233,
+    "unstable": 21
   },
   "be 1.21.100.0 BE->JE": {
     "declared_loss": 464,

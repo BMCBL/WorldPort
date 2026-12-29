@@ -12,7 +12,8 @@ use bmcbl_plugin_api::native::abi::{self, AbiHeader, EventWake, NativeModuleApi}
 
 use crate::session::Session;
 
-static SESSION: Mutex<Option<(u64, Session)>> = Mutex::new(None);
+enum SessionSlot { Empty, Running(u64, Session), Closing }
+static SESSION: Mutex<SessionSlot> = Mutex::new(SessionSlot::Empty);
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 static API: NativeModuleApi = NativeModuleApi {
     header: NativeModuleApi::HEADER,
@@ -40,14 +41,14 @@ unsafe extern "C" fn create_instance(
             return abi::INVALID_ARGUMENT;
         }
         let mut slot = SESSION.lock().unwrap_or_else(|error| error.into_inner());
-        if slot.is_some() {
+        if !matches!(*slot,SessionSlot::Empty) {
             return abi::BUSY;
         }
         let Ok(session) = Session::start(wake) else {
             return abi::INTERNAL;
         };
         let id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        *slot = Some((id, session));
+        *slot = SessionSlot::Running(id,session);
         // SAFETY: the caller provides one writable instance handle for this call.
         unsafe { out.write(id) };
         abi::OK
@@ -103,22 +104,29 @@ unsafe extern "C" fn cancel_command(id: u64, request: u64) -> i32 {
 
 unsafe extern "C" fn destroy_instance(id: u64) -> i32 {
     ffi(|| {
-        let mut slot = SESSION.lock().unwrap_or_else(|error| error.into_inner());
-        if !slot
-            .as_ref()
-            .is_some_and(|(current_id, _)| id == *current_id)
-        {
-            return abi::INVALID_HANDLE;
-        }
-        slot.take()
-            .map_or(abi::INVALID_HANDLE, |(_, session)| session.stop())
+        let session={
+            let mut slot=SESSION.lock().unwrap_or_else(|error|error.into_inner());
+            if !matches!(&*slot,SessionSlot::Running(current,_) if id==*current) {
+                return abi::INVALID_HANDLE;
+            }
+            let SessionSlot::Running(_,session)=std::mem::replace(&mut *slot,SessionSlot::Closing) else {
+                unreachable!("slot was checked under the same lock");
+            };
+            session
+        };
+        // Joining can wait for disk I/O or a final wake callback. Do not hold the
+        // global ABI lock across that wait. A fresh instance remains BUSY until
+        // this worker is joined and its callback lease released.
+        let status=catch_unwind(AssertUnwindSafe(||session.stop())).unwrap_or(abi::INTERNAL);
+        *SESSION.lock().unwrap_or_else(|error|error.into_inner())=SessionSlot::Empty;
+        status
     })
 }
 
 fn instance(id: u64, call: impl FnOnce(&Session) -> i32) -> i32 {
     let slot = SESSION.lock().unwrap_or_else(|error| error.into_inner());
-    match slot.as_ref() {
-        Some((current, session)) if *current == id => call(session),
+    match &*slot {
+        SessionSlot::Running(current, session) if *current == id => call(session),
         _ => abi::INVALID_HANDLE,
     }
 }

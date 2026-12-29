@@ -87,6 +87,8 @@ pub(super) struct Differences {
 }
 
 pub(super) fn compare(first: &NbtTag, second: &NbtTag, kind: Cells) -> Differences {
+    let full = |chunk: &NbtTag| matches!(kind, Cells::Biomes) && chunk.get_int("DataVersion").unwrap_or(0) >= 5136;
+    let (left_full, right_full) = (full(first), full(second));
     let first = sections(first);
     let second = sections(second);
     let positions: BTreeSet<_> = first.keys().chain(second.keys()).copied().collect();
@@ -96,7 +98,9 @@ pub(super) fn compare(first: &NbtTag, second: &NbtTag, kind: Cells) -> Differenc
     for y in positions {
         let left = Palette::from_section(first.get(&y).copied(), kind, key, min_bits);
         let right = Palette::from_section(second.get(&y).copied(), kind, key, min_bits);
-        compare_section(&left, &right, count, empty, &mut result, &mut rows);
+        let full = left_full || right_full;
+        compare_section(&left, &right, if full {4096} else {count}, empty,
+            full && !left_full, full && !right_full, &mut result, &mut rows);
     }
     result.rows = rows
         .into_iter()
@@ -114,6 +118,8 @@ fn compare_section(
     right: &Palette<'_>,
     count: usize,
     empty: &'static str,
+    left_quart: bool,
+    right_quart: bool,
     result: &mut Differences,
     rows: &mut BTreeMap<String, (u64, u64)>,
 ) {
@@ -122,12 +128,13 @@ fn compare_section(
     let cells = if uniform { 1 } else { count };
     let weight = if uniform { count as u64 } else { 1 };
     for cell in 0..cells {
-        let index = left.index(cell);
+        let quart = ((cell >> 10) << 4) | (((cell >> 6) & 3) << 2) | ((cell >> 2) & 3);
+        let index = left.index(if left_quart { quart } else { cell });
         if let Some(used) = used.get_mut(index) {
             *used = true;
         }
         let before = left.label(index, empty);
-        let after = right.label(right.index(cell), empty);
+        let after = right.label(right.index(if right_quart { quart } else { cell }), empty);
         if before != empty || after != empty {
             result.occupied += weight;
         }
@@ -161,6 +168,27 @@ fn sections(chunk: &NbtTag) -> BTreeMap<i64, &NbtTag> {
 mod tests {
     use super::*;
     use crate::nbt::{compound, tag_list, tag_string};
+
+    #[test]
+    fn full_resolution_biome_at_far_corner_is_not_skipped() {
+        let mut a=chunk(0,0);
+        a.set("DataVersion",NbtTag::Int(5136));
+        let mut b=a.clone();
+        let replace = |chunk: &mut NbtTag, last: i64| {
+            let mut sections=chunk.get_list("sections").unwrap().to_vec();
+            let mut biomes=sections[0].get("biomes").unwrap().clone();
+            let mut words=vec![0;64];
+            words[63]=last;
+            biomes.set("data",NbtTag::LongArray(words));
+            sections[0].set("biomes",biomes);
+            chunk.set("sections",tag_list(sections));
+        };
+        replace(&mut a,0);replace(&mut b,i64::MIN);
+        assert_eq!(compare(&a,&b,Cells::Biomes).mismatches,1);
+        // A single legacy quart spans 64 block-resolved biome cells.
+        let legacy=chunk(0,1);
+        assert_eq!(compare(&a,&legacy,Cells::Biomes).mismatches,64);
+    }
 
     fn chunk(block_word: i64, biome_word: i64) -> NbtTag {
         compound([(

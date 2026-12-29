@@ -140,7 +140,7 @@ impl JavaWorld {
         let data_dir = root.join("data").join("minecraft");
         Ok(Self {
             world_gen_settings: read_split_data(&data_dir, "world_gen_settings"),
-            game_rules: read_split_data(&data_dir, "game_rules"),
+            game_rules: read_java_game_rules(&data_dir,level_dat.tag.get("Data").expect("checked Data"))?,
             weather: read_split_data(&data_dir, "weather"),
             world_clocks: read_split_data(&data_dir, "world_clocks"),
             root,
@@ -294,27 +294,12 @@ impl JavaWorld {
     /// decides how to encode them.
     #[must_use]
     pub fn game_rules(&self) -> Vec<(String, NbtTag)> {
-        let source = self
-            .game_rules
-            .as_ref()
-            .or_else(|| self.data().get("GameRules"));
+        let source = self.game_rules.as_ref();
         let Some(compound) = source.and_then(|rules| rules.as_compound()) else {
             return Vec::new();
         };
         compound
             .iter()
-            .filter(|(_, value)| {
-                matches!(
-                    value,
-                    NbtTag::Byte(_)
-                        | NbtTag::Int(_)
-                        | NbtTag::Short(_)
-                        | NbtTag::Long(_)
-                        | NbtTag::Float(_)
-                        | NbtTag::Double(_)
-                        | NbtTag::String(_)
-                )
-            })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect()
     }
@@ -562,6 +547,36 @@ fn read_split_data(dir: &Path, name: &str) -> Option<NbtTag> {
         .get("data")
         .cloned()
         .or_else(|| Some(document.tag.clone()))
+}
+
+/// A missing rule file may be synthesized by vanilla. A corrupt existing
+/// file is not equivalent to a world with no rules.
+pub(crate) fn read_java_game_rules(dir: &Path, data:&NbtTag) -> Result<Option<NbtTag>> {
+    // A classic save may have an unrelated, outdated sidecar. The actual
+    // source version, not the mere presence of a path, determines ownership.
+    let version=data.get_int("DataVersion").unwrap_or(0);
+    if version>=4786 {
+        if let Some(rules)=read_split_game_rules(dir)? { return Ok(Some(rules)); }
+    }
+    let names=if version>=i64::from(crate::mapping::game_rules::TYPED_RULES_VERSION) {
+        ["game_rules","GameRules"]
+    } else { ["GameRules","game_rules"] };
+    for name in names {
+        if let Some(inline)=data.get(name) {
+            if inline.as_compound().is_none() { return Err(WorldPortError::invalid(format!("Java {name} is not a rule compound"))); }
+            return Ok(Some(inline.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn read_split_game_rules(dir: &Path) -> Result<Option<NbtTag>> {
+    let file = dir.join("game_rules.dat");
+    if !file.try_exists().map_err(|e|WorldPortError::io(&file,e))? { return Ok(None); }
+    let doc = je_nbt::read_gzip(&file)?;
+    let data = doc.tag.get("data").filter(|x|x.as_compound().is_some())
+        .ok_or_else(|| WorldPortError::invalid("game_rules.dat is missing its data compound"))?;
+    Ok(Some(data.clone()))
 }
 
 fn read_dat_stems(dir: &Path) -> Result<Vec<(String, PathBuf)>> {

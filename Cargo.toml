@@ -54,7 +54,9 @@ inherits = "release"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# A recoverable Rust panic in a third-party native plugin must not abort
+# the launcher process. ABI and worker entry points catch unwinds.
+panic = "unwind"
 strip = true
 incremental = false
 debug = 0

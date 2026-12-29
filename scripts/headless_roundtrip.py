@@ -27,7 +27,7 @@ BEDROCK_MARKERS = [(-513, 70, 33, "emerald_block"), (-512, -22, 32, "gold_block"
                    (-513, 71, 33, "air")]
 
 
-def run_server(args, root, world, verify, markers=MARKERS, check_spawn=False):
+def run_server(args, root, world, verify, markers=MARKERS, check_spawn=False, biome_checks=()):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -44,7 +44,9 @@ def run_server(args, root, world, verify, markers=MARKERS, check_spawn=False):
     decode_errors = []
     def reader():
         for line in p.stdout:
-            if any(msg in line for msg in ("Recoverable errors when loading section", "missing level data, skipping")) and not decode_errors:
+            if any(msg in line for msg in ("Recoverable errors when loading section", "missing level data, skipping",
+                                         "Failed to read PalettedContainer", "ChunkReadException",
+                                         "Failed to read field", "Unknown registry key")) and not decode_errors:
                 decode_errors.append(line.strip())
             lines.put(line.strip())
         lines.put(None)
@@ -77,6 +79,19 @@ def run_server(args, root, world, verify, markers=MARKERS, check_spawn=False):
                 send(f"execute if block {x} {y} {z} minecraft:{block} run say {token}")
                 try:
                     until("[Server] " + token, 2)
+                    break
+                except RuntimeError:
+                    if attempt == 11:
+                        raise
+        for i, (x, y, z, name) in enumerate(biome_checks):
+            send(f"forceload add {x} {z}")
+            for attempt in range(12):
+                if not verify:
+                    send(f"fillbiome {x-6} {y-6} {z-6} {x+6} {y+6} {z+6} minecraft:{name}")
+                token = f"WP_BIOME_VERIFIED_{i}"
+                send(f"execute if biome {x} {y} {z} minecraft:{name} run say {token}")
+                try:
+                    until("[Server] " + token, 3)
                     break
                 except RuntimeError:
                     if attempt == 11:

@@ -22,6 +22,8 @@ pub fn world_info(path: &Path) -> Result<WorldInfo> {
                 .unwrap_or_else(|| format!("DataVersion {data_version}"));
             WorldInfo {
                 edition: "java".into(),
+                settings: worldport_core::convert::settings::from_java(path,data)?,
+                hardcore: worldport_core::convert::settings::hardcore(data,false),
                 level_name: data.get_str("LevelName").unwrap_or_default().to_owned(),
                 version,
                 ..WorldInfo::default()
@@ -31,6 +33,8 @@ pub fn world_info(path: &Path) -> Result<WorldInfo> {
             let summary = worldport_core::be::inspect::read_metadata(path)?;
             WorldInfo {
                 edition: "bedrock".into(),
+                settings: summary.settings,
+                hardcore: summary.hardcore,
                 level_name: summary.level_name,
                 version: summary.version_label,
                 ..WorldInfo::default()

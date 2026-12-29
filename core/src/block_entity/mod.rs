@@ -39,12 +39,12 @@ pub const BLOCK_ENTITY_IDS: &[(&str, &str)] = &[
     ("barrel", "Barrel"),
     ("beacon", "Beacon"),
     ("bed", "Bed"),
-    ("bee_nest", "Beehive"),
     ("beehive", "Beehive"),
     ("bell", "Bell"),
     ("blast_furnace", "BlastFurnace"),
     ("banner", "Banner"),
     ("brewing_stand", "BrewingStand"),
+    ("brushable_block", "BrushableBlock"),
     ("calibrated_sculk_sensor", "CalibratedSculkSensor"),
     ("campfire", "Campfire"),
     ("chest", "Chest"),
@@ -125,6 +125,7 @@ const SHARED_FIELDS: &[&str] = &[
 #[must_use]
 pub fn java_to_bedrock(je: &NbtTag, report: &mut ReportBuilder) -> Option<IndexMap<String, NbtTag>> {
     let je_id = je.get_str("id")?;
+    if matches!(je_id, "minecraft:piston" | "minecraft:moving_piston") { return None; }
     if !crate::mapping::is_vanilla(je_id) {
         report.warn(
             crate::report::WarningCode::Pruned,
@@ -212,6 +213,24 @@ pub fn java_to_bedrock(je: &NbtTag, report: &mut ReportBuilder) -> Option<IndexM
         );
     }
 
+    if je_id == "minecraft:brushable_block" {
+        if let Some(direction) = je.get_int("hit_direction").filter(|value| (0..=5).contains(value)) {
+            out.insert("brush_direction".to_string(), NbtTag::Byte(direction as i8));
+        }
+        if let Some(item) = je.get("item").and_then(crate::item::read_java_item) {
+            out.insert("item".to_string(), crate::item::write_bedrock_item(&item));
+        } else if let Some(table) = je.get_str("LootTable").and_then(|name| name.strip_prefix("minecraft:archaeology/")) {
+            if matches!(table, "desert_pyramid" | "desert_well" | "ocean_ruin_cold" |
+                "ocean_ruin_warm" | "trail_ruins_common" | "trail_ruins_rare") {
+                out.insert("LootTable".to_string(), tag_string(format!("loot_tables/archaeology/{table}.json")));
+                if let Some(seed) = je.get_int("LootTableSeed") {
+                    out.insert("LootTableSeed".to_string(), NbtTag::Long(seed));
+                }
+            }
+        }
+        // The exact suspicious block ID must come from terrain state rather
+        // than inventing suspicious sand when the source was gravel.
+    }
     // Beehives keep their bee list, with entity data translated best-effort.
     if let Some(bees) = je.get_list("Bees") {
         let mut converted = Vec::new();
@@ -260,6 +279,15 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
             be_id.to_string(),
             format!("non-vanilla block entity {be_id} was pruned"),
         );
+        return None;
+    }
+    // These Bedrock records supplement a block state; they are not Java
+    // block entities. The corresponding block-state converter owns the color
+    // and potted-plant variant. Leaving an invalid Java tag causes registry
+    // decode failures before the block is loaded.
+    if matches!(be_id, "PistonArm" | "MovingBlock") { return None; }
+    if be_id == "SporeBlossom" || (be_id == "Bed" && data_version >= 5023)
+        || (be_id == "FlowerPot" && data_version >= 1519) {
         return None;
     }
     let je_id = block_entity_id_to_java(be_id);
@@ -335,6 +363,33 @@ pub fn bedrock_to_java(be: &NbtTag, report: &mut ReportBuilder, data_version: i3
         );
     }
 
+    if be_id == "BrushableBlock" {
+        if data_version < 3465 {
+            report.warn(crate::report::WarningCode::UnsupportedFeature, be_id, "brushable blocks need Java 1.20 or later");
+            return None;
+        }
+        if let Some(direction) = be.get_int("brush_direction").filter(|value| (0..=5).contains(value)) {
+            out.insert("hit_direction".to_string(), NbtTag::Byte(direction as i8));
+        }
+        if let Some(item) = be.get("item").and_then(crate::item::read_bedrock_item) {
+            out.insert("item".to_string(), crate::item::write_java_item(&item, data_version));
+        } else if let Some(table) = be.get_str("LootTable") {
+            // Restrict to the vanilla archaeology table names found in both
+            // editions. Do not turn unknown/add-on tables into invented IDs.
+            let path = table.strip_prefix("loot_tables/").or_else(|| table.strip_prefix("minecraft:")).unwrap_or(table);
+            let path = path.strip_suffix(".json").unwrap_or(path);
+            if matches!(path, "archaeology/desert_pyramid" | "archaeology/desert_well" |
+                "archaeology/ocean_ruin_cold" | "archaeology/ocean_ruin_warm" |
+                "archaeology/trail_ruins_common" | "archaeology/trail_ruins_rare") {
+                out.insert("LootTable".to_string(), tag_string(format!("minecraft:{path}")));
+                if let Some(seed) = be.get_int("LootTableSeed") {
+                    out.insert("LootTableSeed".to_string(), NbtTag::Long(seed));
+                }
+            } else {
+                report.warn(crate::report::WarningCode::DroppedField, "brushable-loot-table", "archaeology loot table could not be mapped");
+            }
+        }
+    }
     if let Some(bees) = be.get_list("Bees") {
         let mut converted = Vec::new();
         for bee in bees {
@@ -421,7 +476,7 @@ fn split_legacy_color(text: &str) -> (Option<&'static str>, &str) {
         return (None, text);
     };
     match SIGN_COLORS.iter().find(|(_, known)| *known == code) {
-        Some((name, _)) => (Some(name), &text[2..]),
+        Some((name, _)) => (Some(name), chars.as_str()),
         None => (None, text),
     }
 }
@@ -432,6 +487,20 @@ mod tests {
     use crate::item::write_java_item;
     use crate::nbt::tag_list;
 
+    #[test]
+    fn java_26_4_omits_state_only_bedrock_records_and_keeps_brushable_item() {
+        let mut report = crate::report::ReportBuilder::new("bedrock", "java", "test", "test");
+        for id in ["Bed", "SporeBlossom", "FlowerPot"] {
+            assert!(bedrock_to_java(&compound([("id", tag_string(id))]), &mut report, 5136).is_none());
+        }
+        let input = compound([("id", tag_string("BrushableBlock")),
+            ("brush_direction", NbtTag::Byte(3)),
+            ("item", compound([("Name", tag_string("minecraft:emerald")), ("Count", NbtTag::Byte(1))]))]);
+        let output = bedrock_to_java(&input, &mut report, 5136).unwrap();
+        assert_eq!(output.get_str("id"), Some("minecraft:brushable_block"));
+        assert_eq!(output.get_int("hit_direction"), Some(3));
+        assert_eq!(output.get("item").and_then(|i| i.get_str("id")), Some("minecraft:emerald"));
+    }
     #[test]
     fn chest_items_and_fields_convert_both_ways() {
         let mut report =
@@ -474,7 +543,6 @@ mod tests {
         assert_eq!(stacks[0].1.count, 5);
     }
 
-    #[test]
     #[test]
     fn a_coloured_sign_keeps_its_colour_through_the_roundtrip() {
         // Bedrock has no colour field, so a red sign has to survive as a legacy
@@ -545,6 +613,7 @@ mod tests {
         assert!(!text.contains('\u{a7}'), "{text:?}");
     }
 
+    #[test]
     fn sign_text_joins_and_splits_lines() {
         let mut report =
             crate::report::ReportBuilder::new("java", "bedrock", "test", "test");

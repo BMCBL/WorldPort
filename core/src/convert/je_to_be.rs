@@ -28,7 +28,7 @@ use crate::error::{Result, WorldPortError};
 use crate::je::nbt as je_nbt;
 use crate::je::world::JavaWorld;
 use crate::je::{JeChunkPos, JeDimension};
-use crate::mapping::biomes::bedrock_biome_id;
+use super::biome_sections::{BiomePolicy, read as convert_biomes, uniform};
 use crate::mapping::schema::{JavaCatalog, bedrock_catalog};
 use crate::mapping::{BlockMapper, MappedState};
 use crate::nbt::{NbtExt, TagValue};
@@ -43,6 +43,9 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
             world.data_version()
         )));
     }
+    plan.settings.validate(plan.features.level_dat).map_err(WorldPortError::invalid)?;
+    plan.settings.validate_bedrock().map_err(WorldPortError::invalid)?;
+    super::settings::validate_hardcore(world.data(), &plan.settings, false)?;
     super::prepare_target(&plan.target, plan.overwrite)?;
     let mut report = ReportBuilder::new(
         "java",
@@ -116,11 +119,17 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
         );
     }
 
+    options.check_cancelled()?;
     report.begin_stage("create-world");
-    let be_options = create_options(&world)?;
+    let mut be_options = create_options(&world)?;
+    if !plan.features.level_dat {
+        be_options.game_mode = Default::default();
+        be_options.difficulty = Default::default();
+    }
     let mut output = BedrockOutput::create(&plan.target, be_options)?;
     report.end_stage();
 
+    options.check_cancelled()?;
     report.begin_stage("terrain");
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(plan.jobs)
@@ -142,7 +151,8 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
     }
     let total = dimensions.iter().map(|(_, positions)| positions.len() as u64).sum::<u64>();
     let mut processed = 0_u64;
-    options.report(Progress::new("terrain", 0, Some(total)));
+    let workers = super::workers::TerrainWorkers::new(pool.current_num_threads(), total);
+    options.report(workers.progress(0));
     // Bound intermediate results relative to worker count.
     let window_size = pool.current_num_threads().saturating_mul(8).clamp(16, 256);
     for (dimension, positions) in dimensions {
@@ -151,10 +161,10 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
             let outcomes: Vec<Result<ChunkOutcome>> = pool.install(|| {
                 window.par_iter().map(|pos| {
                     options.check_cancelled()?;
-                    convert_position(
+                    workers.run(options, || convert_position(
                         &world, &mapper, dimension, *pos, &uid_counter,
-                        current_tick, &plan.features, plan.pruning.blocks,
-                    )
+                        current_tick, &plan.features, plan.pruning,
+                    ))
                 }).collect()
             });
             for outcome in outcomes {
@@ -181,13 +191,14 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
                 }
             }
             processed += window.len() as u64;
-            options.report(Progress::new("terrain", processed, Some(total)));
+            if processed==total {options.report(workers.progress(processed));}
         }
     }
     output.flush()?;
     report.end_stage();
     crate::convert::profile::report(&profile_totals.snapshot());
 
+    options.check_cancelled()?;
     report.begin_stage("structures");
     options.report(Progress::new("structures", 0, None));
     if plan.features.chunk_metadata {
@@ -195,6 +206,7 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
     }
     report.end_stage();
 
+    options.check_cancelled()?;
     report.begin_stage("village-interests");
     options.report(Progress::new("village-interests", 0, None));
     if plan.features.village_interests {
@@ -203,6 +215,7 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
     report.end_stage();
 
     crate::world_icon::transfer(&plan.source, &plan.target, super::Edition::Java, &mut report);
+    options.check_cancelled()?;
     report.begin_stage("maps");
     options.report(Progress::new("maps", 0, None));
     if plan.features.maps {
@@ -210,6 +223,7 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
     }
     report.end_stage();
 
+    options.check_cancelled()?;
     report.begin_stage("players");
     options.report(Progress::new("players", 0, None));
     if plan.features.players {
@@ -217,14 +231,16 @@ pub fn convert(plan: &ConversionPlan, options: &ConversionOptions) -> Result<cra
     }
     report.end_stage();
 
+    options.check_cancelled()?;
     report.begin_stage("level.dat");
     options.report(Progress::new("level.dat", 0, None));
     if plan.features.level_dat {
-        let root = level_dat_root(&world, &mut report)?;
+        let root = level_dat_root(&world, &plan.settings, &mut report)?;
         output.write_level_dat(root)?;
     }
     report.end_stage();
 
+    options.check_cancelled()?;
     report.begin_stage("finalize");
     options.report(Progress::new("finalize", 0, None));
     output.finish()?;
@@ -575,7 +591,7 @@ fn convert_position(
     uid_counter: &AtomicI64,
     current_tick: i64,
     features: &super::Features,
-    policy: crate::convert::UnknownDataPolicy,
+    pruning: crate::convert::PruningPolicy,
 ) -> Result<ChunkOutcome> {
     let mut profiler = crate::convert::profile::Profiler::new();
     let mut report = ReportBuilder::new("java", "bedrock", "", "");
@@ -633,7 +649,7 @@ fn convert_position(
         uid_counter,
         current_tick,
         features,
-        policy,
+        pruning,
         &mut interests,
         &mut structures,
         &mut unsupported_structures,
@@ -675,7 +691,7 @@ fn convert_chunk(
     uid_counter: &AtomicI64,
     current_tick: i64,
     features: &super::Features,
-    policy: crate::convert::UnknownDataPolicy,
+    pruning: crate::convert::PruningPolicy,
     interests: &mut crate::poi::InterestInventory,
     structures: &mut Vec<crate::structure::StructureArea>,
     unsupported_structures: &mut BTreeMap<String, u64>,
@@ -685,23 +701,40 @@ fn convert_chunk(
         z: pos.z,
         dimension: dimension_of(dimension),
     };
+    let biome_policy = BiomePolicy { dimension: be_pos.dimension, mode: pruning.biomes };
     let keys = chunk_keys(be_pos);
 
     // Sections, in the Bedrock subchunk grid.
     let mut sections: Vec<SectionWrite> = Vec::new();
+    let mut structural_entities = Vec::new();
+    let version = chunk.get_int("DataVersion").and_then(|v| i32::try_from(v).ok()).unwrap_or(world.data_version());
     if let Some(list) = chunk.get_list("sections") {
         for section in list {
             let y = section
                 .get_int("Y")
                 .and_then(|value| i8::try_from(value).ok())
                 .unwrap_or(0);
-            let outcome = convert_section(
+            let completed = if features.blocks {
+                settle_java_moving_section(section, chunk.get_list("block_entities").unwrap_or_default(), pos, y, version, pruning.blocks, report)?
+            } else {None};
+            let section=completed.as_ref().unwrap_or(section);
+            let outcome = if features.blocks { convert_section(
                 section,
+                version,
                 y,
                 mapper,
                 report,
-                policy,
-            )?;
+                pruning.blocks,
+                biome_policy,
+                features.biomes,
+            )? } else { SectionOutcome { write: None, interests: Default::default(), block_metadata: Vec::new() } };
+            for (slot, metadata) in outcome.block_metadata {
+                structural_entities.push((
+                    (pos.x * 16 + (slot & 15) as i32,
+                     i32::from(y) * 16 + (slot >> 8) as i32,
+                     pos.z * 16 + ((slot >> 4) & 15) as i32), metadata,
+                ));
+            }
             interests.total += outcome.interests.total;
             for (name, count) in outcome.interests.by_name {
                 *interests.by_name.entry(name).or_default() += count;
@@ -713,7 +746,8 @@ fn convert_chunk(
                 sections.push(write);
             } else {
                 // Still record biomes for sections without blocks.
-                if let Some(biome) = convert_biomes(section) {
+                if features.biomes && (section.get("biomes").is_some() || section.get("noise_biomes").is_some()) {
+                    let biome = section_biomes_or_fallback(section, version, y, report, biome_policy)?;
                     sections.push(SectionWrite {
                         y,
                         // A section with only biome data needs a subchunk
@@ -730,16 +764,15 @@ fn convert_chunk(
     }
 
     let mut height_map = [0_i16; 256];
-    let mut quart_biomes: Vec<[u32; 64]> = Vec::new();
-    let min_y = sections.iter().map(|section| section.y).min().unwrap_or(-4);
-    let max_y = sections.iter().map(|section| section.y).max().unwrap_or(19);
-    for y in min_y..=max_y {
-        let biome = sections
-            .iter()
-            .find(|section| section.y == y)
-            .map(|section| section.biomes)
-            .unwrap_or([1_u32; 64]);
-        quart_biomes.push(biome);
+    // The first Data3D storage is anchored at the dimension floor, not
+    // at the first populated section (sparse imports can start much higher).
+    let floor = be_pos.y_range(bedrock_world::ChunkVersion::New).0.div_euclid(16) as i8;
+    let max_y = sections.iter().map(|s| s.y).max().unwrap_or(floor);
+    let mut biomes: Vec<_> = (floor..=max_y).map(|_| uniform(biome_policy.default_id())).collect();
+    for section in &mut sections {
+        if section.y >= floor {
+            biomes[(i16::from(section.y)-i16::from(floor)) as usize] = std::mem::replace(&mut section.biomes, uniform(1));
+        }
     }
 
     // Consume the sections: `encode_section` needs owned palettes and indices,
@@ -797,7 +830,8 @@ fn convert_chunk(
     }
 
     if had_sections {
-        let bytes = encode_biomes(&height_map, &quart_biomes)?;
+        report.counters().biome_cells += biomes.len() as u64 * 4096;
+        let bytes = encode_biomes(&height_map, biomes)?;
         sink.put_raw(keys.data3d.encode(), bytes);
     }
     sink.put_raw(keys.version.encode(), bytes::Bytes::from(vec![CHUNK_VERSION_VALUE]));
@@ -813,6 +847,20 @@ fn convert_chunk(
             if let Some(converted) = crate::block_entity::java_to_bedrock(entity, report) {
                 block_entities.push(NbtTag::Compound(converted));
             }
+        }
+    }
+    // Bedrock requires these structural tags even when Java has no block entity
+    // (modern colored beds) or inventory export is disabled.
+    let mut by_pos = BTreeMap::new();
+    for (index, tag) in block_entities.iter().enumerate() {
+        if let (Some(x),Some(y),Some(z))=(tag.get_int("x"),tag.get_int("y"),tag.get_int("z")) {
+            by_pos.insert((x as i32,y as i32,z as i32),index);
+        }
+    }
+    for ((x,y,z), metadata) in structural_entities {
+        let existing = by_pos.get(&(x,y,z)).and_then(|&index|block_entities.get_mut(index));
+        if let Some(tag) = super::neighbors::write_java_block_metadata(metadata,x,y,z,existing) {
+            block_entities.push(tag);
         }
     }
     if !block_entities.is_empty() {
@@ -832,7 +880,7 @@ fn convert_chunk(
         })?;
         for entity in inline.iter().chain(external.iter()) {
             let uid = uid_counter.fetch_add(1, Ordering::Relaxed);
-            let Some(payload) = crate::entity::java_to_bedrock(entity, uid, report) else {
+            let Some(payload) = crate::entity::java_to_bedrock(entity, uid, report, mapper) else {
                 continue;
             };
             let actor_pos = crate::entity::chunk_of(&payload).unwrap_or((be_pos.x, be_pos.z));
@@ -984,7 +1032,7 @@ fn encode_air_section(y: i8) -> Result<bytes::Bytes> {
             primary_palette: vec![air_state()],
             liquid: None,
             liquid_palette: Vec::new(),
-            biomes: [0; 64],
+            biomes: uniform(0),
         })
         .map_err(|error| error.to_string())?;
         // The v9 header is version, storage count, then signed section Y.
@@ -1000,36 +1048,100 @@ fn encode_air_section(y: i8) -> Result<bytes::Bytes> {
     }
 }
 
+/// Complete Java's moving piston using the blockState saved in its moving
+/// piston block entity. Java and Bedrock differ in piston scheduling; copying
+/// a technical placeholder without its animation state would lose the block.
+fn settle_java_moving_section(
+    section:&NbtTag,entities:&[NbtTag],pos:JeChunkPos,y:i8,version:i32,
+    policy:crate::convert::UnknownDataPolicy,report:&mut ReportBuilder,
+)->Result<Option<NbtTag>> {
+    let Some(storage)=section.get("block_states") else{return Ok(None)};
+    let Some(entries)=storage.get_list("palette") else{return Ok(None)};
+    if !entries.iter().any(|entry|crate::je::chunk::palette_id(entry)==Some("minecraft:moving_piston")){return Ok(None)}
+    let mut palette=entries.to_vec();
+    let mut indices=decode_indices(storage.get_i64_array("data"),SECTION_BLOCKS,palette_bits(palette.len()));
+    let mut payloads=BTreeMap::new();
+    for entity in entities.iter().filter(|entity|matches!(entity.get_str("id"),Some("minecraft:piston"|"minecraft:moving_piston"))) {
+        let (Some(x),Some(wy),Some(z))=(entity.get_int("x"),entity.get_int("y"),entity.get_int("z")) else {continue};
+        if x.div_euclid(16)!=i64::from(pos.x)||z.div_euclid(16)!=i64::from(pos.z)||wy.div_euclid(16)!=i64::from(y){continue}
+        payloads.insert(((wy.rem_euclid(16) as usize)<<8)|((z.rem_euclid(16) as usize)<<4)|x.rem_euclid(16) as usize,entity);
+    }
+    for (slot,index) in indices.iter_mut().enumerate() {
+        if palette.get(usize::from(*index)).and_then(crate::je::chunk::palette_id)!=Some("minecraft:moving_piston"){continue}
+        let coords=format!("{},{},{}",pos.x*16+(slot&15) as i32,i32::from(y)*16+(slot>>8) as i32,pos.z*16+((slot>>4)&15) as i32);
+        let payload=payloads.get(&slot).and_then(|entity|entity.get("blockState").or_else(||entity.get("block_state")));
+        let entry=match payload {
+            Some(state) if crate::je::chunk::palette_id(state).is_some() && crate::je::chunk::palette_id(state)!=Some("minecraft:moving_piston") => {
+                let name=crate::je::chunk::palette_id(state).unwrap();
+                report.warn(WarningCode::Lossy,format!("moving-piston:{coords}"),format!("completed stored piston payload {name}; animation timing was not transferred"));
+                state.clone()
+            }
+            _ => {
+                if policy==crate::convert::UnknownDataPolicy::Error {return Err(WorldPortError::unsupported(format!("moving piston at {coords} lacks its stored block state")));}
+                report.warn(WarningCode::Skipped,format!("moving-piston:{coords}"),"moving piston had no stored block state; replaced with air");
+                crate::nbt::compound([(if version>=5023 {"id"} else {"Name"},crate::nbt::tag_string("minecraft:air"))])
+            }
+        };
+        *index=if let Some(i)=palette.iter().position(|e|e==&entry){u16::try_from(i).map_err(|_|WorldPortError::other("moving-piston palette exceeds u16"))?}
+        else{let i=u16::try_from(palette.len()).map_err(|_|WorldPortError::other("moving-piston palette exceeds u16"))?;palette.push(entry);i};
+    }
+    // Remove the now-unreferenced moving-piston palette entries so the normal
+    // per-state map does not report a nonexistent technical placeholder.
+    let mut used=vec![false;palette.len()];
+    for &index in &indices {if let Some(flag)=used.get_mut(usize::from(index)){*flag=true;}}
+    let mut remap=vec![0u16;palette.len()];let mut compact=Vec::new();
+    for (old,entry) in palette.into_iter().enumerate(){
+        if !used[old] {continue}
+        remap[old]=u16::try_from(compact.len()).map_err(|_|WorldPortError::other("moving-piston compact palette exceeds u16"))?;
+        compact.push(entry);
+    }
+    for index in &mut indices {*index=remap.get(usize::from(*index)).copied().unwrap_or(0);}
+    let mut completed=section.clone();
+    let storage=completed.get_mut("block_states").ok_or_else(||WorldPortError::nbt("missing block_states"))?;
+    let len=compact.len();
+    storage.set("palette",crate::nbt::tag_list(compact));
+    storage.remove("data");
+    if len>1 {storage.set("data",super::be_to_je::pack_indices(&indices,palette_bits(len)));}
+    Ok(Some(completed))
+}
+
 /// Section conversion result: the storage write (when non-empty) plus the
 /// village-interest blocks found in the section.
 struct SectionOutcome {
     write: Option<SectionWrite>,
     interests: crate::poi::InterestInventory,
+    block_metadata: Vec<(usize, super::neighbors::JavaBlockMetadata)>,
 }
 
 fn convert_section(
     section: &NbtTag,
+    version: i32,
     y: i8,
     mapper: &BlockMapper,
     report: &mut ReportBuilder,
     policy: crate::convert::UnknownDataPolicy,
+    biome_policy: BiomePolicy,
+    include_biomes: bool,
 ) -> Result<SectionOutcome> {
     let Some(block_states) = section.get("block_states") else {
         return Ok(SectionOutcome {
             write: None,
             interests: Default::default(),
+            block_metadata: Vec::new(),
         });
     };
     let Some(palette) = block_states.get_list("palette") else {
         return Ok(SectionOutcome {
             write: None,
             interests: Default::default(),
+            block_metadata: Vec::new(),
         });
     };
     if palette.is_empty() {
         return Ok(SectionOutcome {
             write: None,
             interests: Default::default(),
+            block_metadata: Vec::new(),
         });
     }
     let data = block_states.get_i64_array("data");
@@ -1043,6 +1155,7 @@ fn convert_section(
         return Ok(SectionOutcome {
             write: None,
             interests: Default::default(),
+            block_metadata: Vec::new(),
         });
     }
     let entries: Vec<(String, BTreeMap<String, String>)> = palette
@@ -1172,6 +1285,8 @@ fn convert_section(
             slot_liquid[index] = 1;
         }
     }
+    let metadata_by_palette: Vec<_> = entries.iter().map(|(name,properties)|super::neighbors::java_block_metadata(name,properties)).collect();
+    let mut block_metadata = Vec::new();
     let mut any_block = false;
     let mut out_of_range: u64 = 0;
     for x in 0..16_usize {
@@ -1194,6 +1309,9 @@ fn convert_section(
                 };
                 if mapped != 0 {
                     any_block = true;
+                    if let Some(Some(metadata))=metadata_by_palette.get(entry_index) {
+                        block_metadata.push((je_index,*metadata));
+                    }
                     primary[be_offset] = u16::try_from(mapped - 1).unwrap_or(0);
                 }
                 if fluid != 0 {
@@ -1225,12 +1343,14 @@ fn convert_section(
         return Ok(SectionOutcome {
             write: None,
             interests,
+            block_metadata,
         });
     }
     // A malformed/missing biome tag must not silently erase a section whose
     // block palette was already decoded. In strict mode fail; in fallback mode
     // emit explicit diagnostics and use plains until a valid biome is available.
-    let biomes = section_biomes_or_fallback(section, y, report, policy)?;
+    let biomes = if include_biomes { section_biomes_or_fallback(section, version, y, report, biome_policy)? }
+        else { uniform(biome_policy.default_id()) };
     Ok(SectionOutcome {
         write: Some(SectionWrite {
             y,
@@ -1241,19 +1361,21 @@ fn convert_section(
             biomes,
         }),
         interests,
+        block_metadata,
     })
 }
 
 fn section_biomes_or_fallback(
     section: &NbtTag,
+    version: i32,
     y: i8,
     report: &mut ReportBuilder,
-    policy: crate::convert::UnknownDataPolicy,
-) -> Result<[u32; 64]> {
-    if let Some(biomes) = convert_biomes(section) {
+    policy: BiomePolicy,
+) -> Result<bedrock_world::BiomeStorage> {
+    if let Some(biomes) = convert_biomes(section, version, policy, report)? {
         return Ok(biomes);
     }
-    if policy == crate::convert::UnknownDataPolicy::Error {
+    if policy.mode == crate::convert::UnknownDataPolicy::Error {
         return Err(WorldPortError::unsupported(format!(
             "section {y} has convertible blocks but missing or invalid biome data"
         )));
@@ -1261,43 +1383,15 @@ fn section_biomes_or_fallback(
     report.warn(
         WarningCode::Lossy,
         format!("section:{y}:biomes"),
-        "missing biome data; substituted plains instead of discarding blocks",
+        format!("missing or invalid biome data; substituted dimension biome {} instead of discarding blocks", policy.default_id()),
     );
-    Ok([1_u32; 64])
-}
-
-fn convert_biomes(section: &NbtTag) -> Option<[u32; 64]> {
-    let biomes = section.get("biomes")?;
-    let palette = biomes.get_list("palette")?;
-    let names: Vec<u32> = palette
-        .iter()
-        .map(|entry| {
-            let name = entry.as_str_value().unwrap_or("minecraft:plains");
-            bedrock_biome_id(name).unwrap_or(1)
-        })
-        .collect();
-    let mut result = [names.first().copied().unwrap_or(1); 64];
-    if names.len() > 1 {
-        let bits = biomes_bits(names.len());
-        if let Some(data) = biomes.get_i64_array("data") {
-            for (index, value) in decode_indices(Some(data), 64, bits).iter().enumerate() {
-                result[index] = names.get(*value as usize).copied().unwrap_or(1);
-            }
-        }
-    }
-    Some(result)
+    Ok(uniform(policy.default_id()))
 }
 
 /// Java palette index width: at least 4 bits for blocks.
 fn palette_bits(len: usize) -> u32 {
     let needed = usize::BITS - len.saturating_sub(1).leading_zeros();
     needed.max(4)
-}
-
-/// Java biome palette index width: at least 1 bit when more than one entry.
-fn biomes_bits(len: usize) -> u32 {
-    let needed = usize::BITS - len.saturating_sub(1).leading_zeros();
-    needed.max(1)
 }
 
 /// Decodes Java's non-straddling packed long array.
@@ -1363,7 +1457,7 @@ fn lava_state() -> BlockState {
     }
 }
 
-fn level_dat_root(world: &JavaWorld, report: &mut ReportBuilder) -> Result<NbtTag> {
+fn level_dat_root(world: &JavaWorld, settings:&worldport_protocol::WorldSettings, report: &mut ReportBuilder) -> Result<NbtTag> {
     let data = world.data();
     let spawn = spawn_of(world);
     let mut root = IndexMap::new();
@@ -1378,18 +1472,16 @@ fn level_dat_root(world: &JavaWorld, report: &mut ReportBuilder) -> Result<NbtTa
     root.insert("SpawnX".to_string(), NbtTag::Int(spawn.x));
     root.insert("SpawnY".to_string(), NbtTag::Int(spawn.y));
     root.insert("SpawnZ".to_string(), NbtTag::Int(spawn.z));
+    let (mode,diff)=super::settings::resolve(data,settings,false,report);
+    root.insert("IsHardcore".into(),NbtTag::Byte(i8::from(super::settings::hardcore(data,false))));
+    if mode==worldport_protocol::GameMode::Creative || data.get_bool("allowCommands")==Some(true){ root.insert("hasBeenLoadedInCreative".into(),NbtTag::Byte(1)); }
     root.insert(
         "GameType".to_string(),
-        NbtTag::Int(i32::try_from(data.get_int("GameType").unwrap_or(0)).unwrap_or(0)),
+        NbtTag::Int(super::settings::mode_id(mode,true)),
     );
     root.insert(
         "Difficulty".to_string(),
-        NbtTag::Int(match difficulty_name(data) {
-            "peaceful" => 0,
-            "easy" => 1,
-            "normal" => 2,
-            _ => 3,
-        }),
+        NbtTag::Int(super::settings::difficulty_id(diff)),
     );
     root.insert(
         "Time".to_string(),
@@ -1441,43 +1533,13 @@ fn level_dat_root(world: &JavaWorld, report: &mut ReportBuilder) -> Result<NbtTa
             NbtTag::Int(0),
         ]),
     );
-    for (name, value) in world.game_rules() {
-        let row = crate::mapping::game_rules::find_by_java(&name);
-        let key = crate::mapping::game_rules::bedrock_key(&name);
-        let Some(tag) = gamerule_tag(&value) else {
-            report.warn(
-                WarningCode::DroppedField,
-                key.clone(),
-                "gamerule value is not a boolean or integer",
-            );
-            continue;
-        };
-        // Inverted rules (elytra movement check) flip between editions.
-        let tag = match (row, tag) {
-            (Some((_, _, _, _, true)), NbtTag::Byte(value)) => NbtTag::Byte(i8::from(value == 0)),
-            (_, tag) => tag,
-        };
-        root.insert(key, tag);
+    if !super::settings::hardcore(data,false) && data.get("difficulty_settings").and_then(|d|d.get_bool("locked")).or_else(||data.get_bool("DifficultyLocked"))==Some(true){
+        report.warn(WarningCode::DroppedField,"DifficultyLocked","Bedrock has no equivalent lock for a non-hardcore world's difficulty");
     }
+    let mut rules=crate::mapping::game_rules::to_bedrock(&world.game_rules(),report);
+    super::settings::apply_rule_overrides(&mut rules,settings);
+    root.extend(rules);
     Ok(NbtTag::Compound(root))
-}
-
-/// Normalises a Java gamerule value to a Bedrock flat tag.
-fn gamerule_tag(value: &NbtTag) -> Option<NbtTag> {
-    match value {
-        NbtTag::String(text) => {
-            if text == "true" || text == "false" {
-                Some(NbtTag::Byte(i8::from(text == "true")))
-            } else {
-                text.parse::<i32>().ok().map(NbtTag::Int)
-            }
-        }
-        NbtTag::Byte(value) => Some(NbtTag::Byte(*value)),
-        NbtTag::Short(value) => Some(NbtTag::Int(i32::from(*value))),
-        NbtTag::Int(value) => Some(NbtTag::Int(*value)),
-        NbtTag::Long(value) => Some(NbtTag::Int(i32::try_from(*value).ok()?)),
-        _ => None,
-    }
 }
 
 /// Result of mapping one Java chunk status to a Bedrock dimension.
@@ -1509,6 +1571,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moving_piston_payload_is_settled_at_exact_java_coordinate() {
+        use crate::nbt::{compound,tag_string,tag_list};
+        use crate::convert::UnknownDataPolicy;
+        for (version,id_key,props_key) in [(4440,"Name","Properties"),(5136,"id","properties")] {
+            let air=compound([(id_key,tag_string("minecraft:air"))]);
+            let moving=compound([(id_key,tag_string("minecraft:moving_piston")),
+                (props_key,compound([("facing",tag_string("east")),("type",tag_string("sticky"))]))]);
+            let mut indices=vec![0u16;SECTION_BLOCKS];indices[15]=1;
+            let section=compound([("Y",NbtTag::Byte(0)),
+                ("block_states",compound([("palette",tag_list(vec![air,moving])),
+                    ("data",super::super::be_to_je::pack_indices(&indices,4))]))]);
+            let payload=compound([(id_key,tag_string("minecraft:oak_log")),(props_key,compound([("axis",tag_string("x"))]))]);
+            let entity=compound([("id",tag_string("minecraft:piston")),("x",NbtTag::Int(-1)),("y",NbtTag::Int(0)),("z",NbtTag::Int(0)),("blockState",payload)]);
+            let mut report=ReportBuilder::new("java","bedrock","test","unused");
+            let completed=settle_java_moving_section(&section,&[entity],JeChunkPos::new(-1,0),0,version,UnknownDataPolicy::Fallback,&mut report).unwrap().unwrap();
+            let storage=completed.get("block_states").unwrap();
+            let palette=storage.get_list("palette").unwrap();
+            let indices=decode_indices(storage.get_i64_array("data"),SECTION_BLOCKS,palette_bits(palette.len()));
+            assert_eq!(crate::je::chunk::palette_id(&palette[indices[15] as usize]),Some("minecraft:oak_log"));
+            assert_eq!(palette[indices[15] as usize].get(props_key).unwrap().get_str("axis"),Some("x"));
+            assert_eq!(crate::je::chunk::palette_id(&palette[indices[14] as usize]),Some("minecraft:air"));
+            assert!(report.finish().warnings.iter().any(|w|w.key=="moving-piston:-1,0,0"));
+            let mut report=ReportBuilder::new("java","bedrock","test","unused");
+            assert!(settle_java_moving_section(&section,&[],JeChunkPos::new(-1,0),0,version,UnknownDataPolicy::Error,&mut report).is_err());
+        }
+    }
+
+    #[test]
     fn cached_air_subchunk_matches_the_normal_encoder() {
         for y in [-4, 0, 19] {
             let expected = encode_section(SectionWrite {
@@ -1517,7 +1607,7 @@ mod tests {
                 primary_palette: vec![air_state()],
                 liquid: None,
                 liquid_palette: Vec::new(),
-                biomes: [0; 64],
+                biomes: uniform(0),
             }).unwrap();
             assert_eq!(encode_air_section(y).unwrap(), expected);
         }
@@ -1530,18 +1620,20 @@ mod tests {
         assert_eq!(
             section_biomes_or_fallback(
                 &section,
+                5136,
                 -4,
                 &mut report,
-                crate::convert::UnknownDataPolicy::Fallback,
+                BiomePolicy { dimension: Dimension::Overworld, mode: crate::convert::UnknownDataPolicy::Fallback },
             ).expect("fallback"),
-            [1_u32; 64],
+            uniform(1),
         );
         assert!(
             section_biomes_or_fallback(
                 &section,
+                5136,
                 -4,
                 &mut report,
-                crate::convert::UnknownDataPolicy::Error,
+                BiomePolicy { dimension: Dimension::Overworld, mode: crate::convert::UnknownDataPolicy::Error },
             ).is_err(),
         );
     }
@@ -1578,7 +1670,7 @@ mod tests {
         assert_eq!(palette_bits(1), 4);
         assert_eq!(palette_bits(2), 4);
         assert_eq!(palette_bits(17), 5);
-        assert_eq!(biomes_bits(2), 1);
-        assert_eq!(biomes_bits(5), 3);
+        assert_eq!(super::super::biome_sections::biome_bits(2), 1);
+        assert_eq!(super::super::biome_sections::biome_bits(5), 3);
     }
 }
